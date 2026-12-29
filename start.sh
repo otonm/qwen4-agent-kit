@@ -173,7 +173,7 @@ until [[ "$(docker inspect -f '{{.State.Health.Status}}' coding-agent-llm)" == h
     sleep 1
     printf '\n' >&2
     docker logs --since "$since" --tail 15 coding-agent-llm 2>&1 | uniq >&2
-    die "the server keeps stopping: see the ERROR above. Correct .env, then run ./start.sh again (docker compose down stops the attempts)."
+    die "the server keeps stopping: see the ERROR above. Correct .env, then run ./start.sh again (./stop.sh stops the attempts)."
   fi
   sleep 2
 done
@@ -192,4 +192,4 @@ echo "  API key: API_KEY in .env (default: local). The monitor has no login: any
 echo
 docker logs --since "$since" coding-agent-llm 2>&1 | sed -n '/^== pi coding agent config/,/^On another machine/p'
 echo
-echo "Stop: docker compose down    Logs: docker compose logs -f llm    After a change in .env: ./start.sh"
+echo "Stop: ./stop.sh    Logs: docker compose logs -f llm    After a change in .env: ./start.sh"

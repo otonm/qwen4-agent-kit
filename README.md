@@ -70,6 +70,7 @@ If a container crashes, docker starts it again.
 | path | content |
 |---|---|
 | `start.sh` | check and start everything |
+| `stop.sh` | stop everything and remove the containers; models, settings and statistics stay |
 | `.env`, `.env.example` | your settings, and the template |
 | `compose.yaml` | the three containers and the smoke test |
 | `llm/` | image and start logic of the engine (`entrypoint.sh`) |
@@ -223,7 +224,7 @@ Checked with the real model: after an abandoned prompt, the answers were the sam
 ./start.sh                            # start, or apply a changed .env
 docker compose ps                     # state of the containers
 docker compose logs -f llm            # log of the engine
-docker compose down                   # stop, and free the GPU
+./stop.sh                             # stop, and free the GPU
 docker compose run --rm smoke         # test the running server
 ```
 **Calibrate again**, for example after a change of hardware:
@@ -236,7 +237,7 @@ docker compose stop llm && docker compose run --rm llm calibrate && ./start.sh
 
 **Update the engine:** see [patches/README.md](patches/README.md).
 
-**Remove everything:** `docker compose down -v`, then `docker image rm codingkit/llm codingkit/proxy codingkit/monitor`. The models stay in `MODELS_DIR`.
+**Remove everything:** `docker compose down -v --remove-orphans`, then `docker image rm codingkit/llm codingkit/proxy codingkit/monitor`. The models stay in `MODELS_DIR`.
 
 ## Connecting clients
 **pi:** `./start.sh` prints a block for `~/.pi/agent/models.json`; it is also in `docker compose logs llm`. Merge it into the file, then choose the model with
@@ -327,7 +328,7 @@ several GPUs, Claude Code as a client.
 ```bash
 docker run --rm -v "$PWD/proxy":/w:ro -w /w -e PYTHONDONTWRITEBYTECODE=1 python:3.13-alpine python -m unittest
 docker run --rm -v "$PWD/monitor":/w:ro -w /w -e PYTHONDONTWRITEBYTECODE=1 python:3.13-alpine python -m unittest
-docker run --rm -v "$PWD":/w:ro koalaman/shellcheck /w/start.sh /w/llm/entrypoint.sh
+docker run --rm -v "$PWD":/w:ro koalaman/shellcheck /w/start.sh /w/stop.sh /w/llm/entrypoint.sh
 ```
 shellcheck may report SC2034 for `gpu` in `entrypoint.sh`: a false alarm.
 A new option needs four places: `.env.example`, `compose.yaml`, `llm/entrypoint.sh`, and this file. The defaults are only in `entrypoint.sh`.

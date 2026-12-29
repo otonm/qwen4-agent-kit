@@ -8,7 +8,7 @@ everything for users; `patches/README.md` the engine changes.
 ./start.sh --test                        # build, start, smoke test
 docker compose build monitor && docker compose up -d --no-deps monitor   # one service; the model keeps running
 docker run --rm -v "$PWD/proxy":/w:ro -w /w -e PYTHONDONTWRITEBYTECODE=1 python:3.13-alpine python -m unittest   # same for monitor/
-docker run --rm -v "$PWD":/w:ro koalaman/shellcheck /w/start.sh /w/llm/entrypoint.sh   # SC2034 for `gpu` is a false alarm
+docker run --rm -v "$PWD":/w:ro koalaman/shellcheck /w/start.sh /w/stop.sh /w/llm/entrypoint.sh   # SC2034 for `gpu` is a false alarm
 ```
 
 ## Rules
