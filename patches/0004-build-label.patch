@@ -1,0 +1,82 @@
+From 6b1674fafa1d99ee811112d1ace5417e541c3d57 Mon Sep 17 00:00:00 2001
+From: coding-agent-kit <kit@localhost>
+Date: Tue, 29 Dec 2026 00:00:45 +0100
+Subject: [PATCH 4/4] build label
+
+What: built with STRATA_BUILD_LABEL, `--version` and /props build_info say
+`rustingstrata <version> (<label>)`, as "(6204c2e, kit patches)". Without it
+nothing changes.
+
+Why: a patched build reported the same version as upstream's.
+
+How: serve::VERSION reads the variable at compile time (option_env!).
+
+Touched: serve::VERSION and labelled (new); the clap `version` of Cli; the
+/props answer in main.rs.
+
+Not covered: the bench header, the update notice and MCP's clientInfo keep the
+plain version.
+
+If it no longer applies, check: where build_info and Cli's version are set.
+---
+ src/main.rs  |  4 ++--
+ src/serve.rs | 17 +++++++++++++++++
+ 2 files changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/src/main.rs b/src/main.rs
+index f81c4af..271e078 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -19,7 +19,7 @@ use std::{collections::BTreeMap, net::{TcpListener, TcpStream}, sync::atomic::Or
+ mod stream_cli;
+ 
+ #[derive(Parser)]
+-#[command(name = "rustingstrata", version, about = "Rust inference engine for Qwen3.5/3.6-family GGUF models")]
++#[command(name = "rustingstrata", version = rusting_strata::serve::VERSION.as_str(), about = "Rust inference engine for Qwen3.5/3.6-family GGUF models")]
+ struct Cli {
+     /// Without a command, strata serves the chat page on 127.0.0.1:8080 on the GPU (else the CPU) and opens it in
+     /// the browser.
+@@ -4485,7 +4485,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
+                             let alias = state.model.clone().unwrap_or_else(|| state.file.clone());
+                             let b = json!({"role": "model", "model_alias": alias, "model_path": state.file, "total_slots": state.slots.max(1),
+                                 "default_generation_settings": {"n_ctx": state.ctx, "params": {}}, "n_ctx_train": state.ctx_train,
+-                                "build_info": concat!("rustingstrata ", env!("CARGO_PKG_VERSION"))});
++                                "build_info": format!("rustingstrata {}", *serve::VERSION)});
+                             drop(state);
+                             return reply(b, "200 OK");
+                         }
+diff --git a/src/serve.rs b/src/serve.rs
+index a2e7043..4760f7c 100644
+--- a/src/serve.rs
++++ b/src/serve.rs
+@@ -250,6 +250,13 @@ pub struct Cancelled;
+ impl std::fmt::Display for Cancelled { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("client closed the connection") } }
+ impl std::error::Error for Cancelled {}
+ 
++/// The version, followed by STRATA_BUILD_LABEL in parentheses when the build set it.
++pub static VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| labelled(env!("CARGO_PKG_VERSION"), option_env!("STRATA_BUILD_LABEL")));
++
++fn labelled(version: &str, label: Option<&str>) -> String {
++    match label.filter(|l| !l.is_empty()) { Some(l) => format!("{version} ({l})"), None => version.into() }
++}
++
+ /// The longest time a stream sends nothing.
+ const KEEP: std::time::Duration = std::time::Duration::from_secs(15);
+ 
+@@ -2202,3 +2209,13 @@ mod call_id_tests {
+         assert_ne!(super::call_id_at(100, 1, 0), super::call_id_at(100, 2, 0));
+     }
+ }
++
++#[cfg(test)]
++mod version_tests {
++    #[test]
++    fn build_label() {
++        assert_eq!(super::labelled("1.2.3", None), "1.2.3");
++        assert_eq!(super::labelled("1.2.3", Some("")), "1.2.3");
++        assert_eq!(super::labelled("1.2.3", Some("abc1234, kit patches")), "1.2.3 (abc1234, kit patches)");
++    }
++}
+-- 
+2.47.3
+

@@ -1,0 +1,176 @@
+From 5391eab180caf5e67817ad50dad8ce4e9ab557df Mon Sep 17 00:00:00 2001
+From: coding-agent-kit <kit@localhost>
+Date: Mon, 28 Dec 2026 23:56:30 +0100
+Subject: [PATCH 3/4] serve: report the conversation cache
+
+What: GET /api/stats has `cache`: ram_used and ram_cap in bytes, `evicted`
+(states dropped for lack of room since the load) and `states` (tokens, bytes,
+system), newest first, at most 32. null for a model without this cache. The
+numbers are those of the `park:` log lines.
+
+Why: whether a conversation is still cached decides if its next turn takes a
+second or minutes, and nothing showed it.
+
+How: src/cache_report.rs holds the last published snapshot. The model thread
+publishes when the parked states change and, through gpu_model_stats, after a
+load and after each request; a poll only reads it.
+
+Touched: cache_report (new); GpuModel::insert_parked, unpark and publish_cache
+(new); gpu_model_stats; the /api/stats answer in main.rs; Stats::unload.
+
+Not covered: the mid-prompt branches kept for rewinding (they use what the
+states leave of the cap) are not counted.
+
+If it no longer applies, check: every place that adds to or removes from
+GpuModel::parked.
+---
+ src/cache_report.rs | 62 +++++++++++++++++++++++++++++++++++++++++++++
+ src/gpu_model.rs    |  9 +++++++
+ src/lib.rs          |  1 +
+ src/main.rs         |  2 ++
+ src/serve.rs        |  1 +
+ 5 files changed, 75 insertions(+)
+ create mode 100644 src/cache_report.rs
+
+diff --git a/src/cache_report.rs b/src/cache_report.rs
+new file mode 100644
+index 0000000..8ddab8f
+--- /dev/null
++++ b/src/cache_report.rs
+@@ -0,0 +1,62 @@
++//! `cache` in `GET /api/stats`: the parked conversation states as they were when they last changed, for the connection
++//! threads to read while the model thread works.
++
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
++
++#[derive(Clone, serde::Serialize)]
++pub struct State {
++    pub tokens: usize,
++    pub bytes: usize,
++    pub system: bool,
++}
++
++#[derive(Clone, serde::Serialize)]
++pub struct Report {
++    ram_used: usize,
++    ram_cap: usize,
++    /// States dropped for lack of room since the load.
++    evicted: usize,
++    /// Newest first, at most 32.
++    states: Vec<State>,
++}
++
++static REPORT: Mutex<Option<Report>> = Mutex::new(None);
++static EVICTED: AtomicUsize = AtomicUsize::new(0);
++
++impl Report {
++    fn new(ram_cap: usize, evicted: usize, newest_first: impl Iterator<Item = State>) -> Report {
++        let mut states: Vec<State> = newest_first.collect();
++        let ram_used = states.iter().map(|s| s.bytes).sum();
++        states.truncate(32);
++        Report { ram_used, ram_cap, evicted, states }
++    }
++}
++
++pub fn evicted(n: usize) { EVICTED.fetch_add(n, Relaxed); }
++
++pub fn publish(ram_cap: usize, newest_first: impl Iterator<Item = State>) {
++    *REPORT.lock().unwrap() = Some(Report::new(ram_cap, EVICTED.load(Relaxed), newest_first));
++}
++
++/// No model, or another one: no cache until it publishes.
++pub fn clear() {
++    EVICTED.store(0, Relaxed);
++    *REPORT.lock().unwrap() = None;
++}
++
++/// None when the model has no such cache.
++pub fn report() -> Option<Report> { REPORT.lock().unwrap().clone() }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn counts_every_state_and_lists_the_newest_32() {
++        let r = Report::new(1000, 2, (0..40).map(|i| State { tokens: i, bytes: 10, system: i == 0 }));
++        assert_eq!((r.ram_used, r.ram_cap, r.evicted, r.states.len(), r.states[0].tokens, r.states[31].tokens), (400, 1000, 2, 32, 0, 31));
++        let v = serde_json::to_value(&r).unwrap();
++        assert_eq!(v["states"][0], serde_json::json!({"tokens": 0, "bytes": 10, "system": true}));
++    }
++}
+diff --git a/src/gpu_model.rs b/src/gpu_model.rs
+index 376b9e6..4203955 100644
+--- a/src/gpu_model.rs
++++ b/src/gpu_model.rs
+@@ -4154,6 +4154,14 @@ impl<'a> GpuModel<'a> {
+             match self.parked.pop() { Some(p) => { total -= p.bytes(); dropped += 1; } None => break }
+         }
+         crate::detail!("park: {} states, {total} of {} B, {dropped} evicted", self.parked.len(), self.cache_ram);
++        crate::cache_report::evicted(dropped);
++        self.publish_cache();
++    }
++
++    /// `cache` in `GET /api/stats`: the parked states as they are now.
++    pub fn publish_cache(&self) {
++        crate::cache_report::publish(self.cache_ram,
++            self.parked.iter().map(|p| crate::cache_report::State { tokens: p.ids.len(), bytes: p.bytes(), system: p.sys }));
+     }
+ 
+     /// The saved state is a kept reply and the stash holds the history before it (as `save_slot` tests).
+@@ -4563,6 +4571,7 @@ impl<'a> GpuModel<'a> {
+     fn unpark(&mut self, i: usize) -> anyhow::Result<()> {
+         self.branches.clear();
+         let p = self.parked.remove(i);
++        self.publish_cache();
+         self.park_conversation()?;
+         self.kv_need(self.cur, p.ids.len())?;
+         // A slot that never saved has no buffers to take the state yet.
+diff --git a/src/lib.rs b/src/lib.rs
+index 77ee438..c1fff02 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -33,6 +33,7 @@ pub mod expert_cache;
+ pub mod cpu_worker;
+ pub mod serve;
+ pub mod active;
++pub mod cache_report;
+ pub mod chat;
+ pub mod vision;
+ pub mod hf;
+diff --git a/src/main.rs b/src/main.rs
+index 5fb7f79..f81c4af 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -4355,6 +4355,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
+                         let mut v = json!(*g);
+                         drop(g);
+                         (v["system"], v["uptime_s"]) = (serve::system(), t0.elapsed().as_secs().into());
++                        v["cache"] = json!(rusting_strata::cache_report::report());
+                         return reply(v, "200 OK");
+                     }
+                     // MCP tools, the sandbox and the stored chats of the page (one guard for all three). Answered here:
+@@ -7310,6 +7311,7 @@ fn gpu_model_stats(g: &GpuModel, s: &mut serve::Stats) {
+     s.experts = g.parts().any(|p| p.cache.is_some()).then(|| g.parts().fold((0, 0), |a, p| (a.0 + p.hits as u64, a.1 + p.misses as u64)));
+     s.drafts = (g.drafts.0 > 0).then_some((g.drafts.0 as u64, g.drafts.1 as u64));
+     s.draft_kind = (g.drafts.0 > 0).then(|| gpu_draft_kind(g));
++    g.publish_cache();
+ }
+ 
+ fn idle_slot(g: &GpuModel, i: usize) -> serve::SlotSnapshot {
+diff --git a/src/serve.rs b/src/serve.rs
+index b36d499..a2e7043 100644
+--- a/src/serve.rs
++++ b/src/serve.rs
+@@ -1548,6 +1548,7 @@ impl Stats {
+     /// The stats with no model loaded (`model` while it loads), keeping the totals and recent requests since start.
+     pub fn unload(&mut self, model: Option<String>) {
+         let recent = std::mem::take(&mut self.recent);
++        crate::cache_report::clear();
+         // Requests that wait for the next model stay listed.
+         let active = std::mem::take(&mut self.active);
+         *self = Stats { loading: model.is_some(), state: if model.is_some() { "loading" } else { "idle" }, model,
+-- 
+2.47.3
+

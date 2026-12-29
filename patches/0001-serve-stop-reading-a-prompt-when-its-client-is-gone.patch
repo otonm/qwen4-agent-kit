@@ -1,0 +1,183 @@
+From 4d3bcb1d27c290e533ae30b97a26f28d0f53fd6e Mon Sep 17 00:00:00 2001
+From: coding-agent-kit <kit@localhost>
+Date: Mon, 28 Dec 2026 20:32:39 +0100
+Subject: [PATCH 1/4] serve: stop reading a prompt when its client is gone
+
+What: a client that disconnects while its prompt is prefilled stops the
+prefill at the next chunk boundary. What was read becomes the saved state,
+so the same prompt (or another turn of the conversation) continues there.
+The log and usage line say finish=client_gone, as for a client that leaves
+during the reply.
+
+Why: the model thread went on reading for a client that was not there, up
+to many minutes at long contexts, blocking everyone else.
+
+How: `between` (called between two chunks) returns `serve::Cancelled`.
+`prefill_cached_body` answers it by saving the state at that boundary, as
+`save_branch` does mid-prefill, if it is not past `keep` (else the state
+already saved at `keep` stays).
+
+Touched: serve::Cancelled (new); GpuModel::prefill_cached_body and
+cancel_prefill (new); Runner::chat (takes the client's stream) and its two
+callers; the `between` closure of Serving::serve_slots.
+
+Not covered (they read to the end, as before): image prompts, a pipelined
+--device split, --rpc, streamed dense models, batched multi-prompt prefill
+(--parallel above 4 on plain models), prompts too short for chunks.
+
+If it no longer applies, check: that `between` is still called between
+chunks of the same prefill_with_inner calls; that save_state at a chunk
+boundary still gives a resumable state (save_branch relies on the same);
+that cache_begin still continues from `saved_ids`.
+---
+ src/gpu_model/prefill.rs | 45 ++++++++++++++++++++++++++++++++++++++++
+ src/main.rs              | 16 +++++++++-----
+ src/serve.rs             |  7 +++++++
+ 3 files changed, 63 insertions(+), 5 deletions(-)
+
+diff --git a/src/gpu_model/prefill.rs b/src/gpu_model/prefill.rs
+index 6782576..e86fa63 100644
+--- a/src/gpu_model/prefill.rs
++++ b/src/gpu_model/prefill.rs
+@@ -647,6 +647,12 @@ impl GpuModel<'_> {
+         self.note_short_tokens(tokens);
+         let reused = self.cache_begin(tokens, keep)?;
+         crate::term::reused(reused);
++        let between = &mut |g: &mut Self| match between(g) {
++            // A streamed or `--rpc` model reads the prompt to its end.
++            Err(e) if e.is::<crate::serve::Cancelled>() && (g.stream.is_some() || !g.rpc.is_empty()) => Ok(()),
++            Err(e) if e.is::<crate::serve::Cancelled>() => g.cancel_prefill(tokens, keep).and(Err(e)),
++            r => r,
++        };
+         if sys > reused {
+             self.prefill_with_inner(&tokens[reused..sys], between)?;
+             self.stash(&tokens[..sys])?;
+@@ -677,6 +683,18 @@ impl GpuModel<'_> {
+         Ok((logits, reused))
+     }
+ 
++    /// A prefill of `tokens` cancelled between two chunks: the prompt read so far becomes the saved state, as
++    /// `save_branch` saves one there. Past `keep` the state saved at `keep` stays (the next turn renders that tail
++    /// anew).
++    fn cancel_prefill(&mut self, tokens: &[u32], keep: usize) -> anyhow::Result<()> {
++        crate::say!("prefill cancelled: the client left, {} of {} tokens read", self.pos, tokens.len());
++        if self.pos <= keep {
++            self.save_state()?;
++            (self.saved_ids, self.saved_owner, self.saved_cvec) = (tokens[..self.pos].to_vec(), self.owner, self.cvec_enabled());
++        }
++        Ok(())
++    }
++
+     /// The start of `prefill_cached`: return to the longest state (saved, stashed or parked) that `tokens[..keep]`
+     /// continues, and return its length.
+     pub(super) fn cache_begin(&mut self, tokens: &[u32], keep: usize) -> anyhow::Result<usize> {
+@@ -2169,6 +2187,33 @@ mod tests {
+         assert_eq!(gm.prefill_cached(&tokens, 0, 4099).unwrap().1, 4096);
+     }
+ 
++    #[test]
++    fn cancelled_prefill_keeps_the_chunks_read() {
++        let path = write_tiny_mtp_gguf("cancelled_prefill", 0);
++        let gg = Gguf::open(&path.0).unwrap();
++        let m = Model::load(&gg).unwrap();
++        let load = || {
++            let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
++            (gm.short, gm.cache_ram) = (1, 8 << 20);
++            gm
++        };
++        let tokens: Vec<u32> = (0..30).map(|i| i % 7 + 1).collect();
++        let fresh = load().prefill_cached(&tokens, 10, 28).unwrap().0;
++        // Within the system prompt, within the history, and past `keep` (the state at `keep` stays).
++        for (sys, keep, stop, kept) in [(10, 28, 8, 8), (10, 28, 18, 18), (0, 6, 12, 6)] {
++            let mut gm = load();
++            let err = gm.prefill_cached_with(&tokens, sys, keep, &mut |g| {
++                if g.pos >= stop { return Err(crate::serve::Cancelled.into()); }
++                Ok(())
++            }).unwrap_err();
++            assert!(err.is::<crate::serve::Cancelled>());
++            assert_eq!(gm.saved_ids, tokens[..kept]);
++            let (logits, reused) = gm.prefill_cached(&tokens, sys, keep).unwrap();
++            assert_eq!(reused, kept);
++            if keep == 28 { assert_eq!(logits, fresh); }
++        }
++    }
++
+     #[test]
+     fn live_prefix_survives_diverging_tails() {
+         let path = write_tiny_mtp_gguf("live_prefix", 0);
+diff --git a/src/main.rs b/src/main.rs
+index 022a289..0bb3ff6 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -651,8 +651,9 @@ impl Runner<'_> {
+     /// Feed a chat prompt as a fresh sequence, reusing the earlier request's state for the shared message history
+     /// (GPU; `h` is the prompt without the assistant header, `system` its system and tools block, kept for
+     /// later requests that rewrite the history). Returns the logits and the number of tokens reused.
+-    /// `ids`, `h`, `s`: the prompt, the history and the system block, tokenized.
+-    fn chat(&mut self, ids: Vec<u32>, h: &[u32], s: &[u32], live: &mut term::Live) -> anyhow::Result<(Vec<u32>, Vec<f32>, usize)> {
++    /// `ids`, `h`, `s`: the prompt, the history and the system block, tokenized. A `client` that leaves stops the
++    /// prefill (the GPU; under `--parallel` the model thread watches it instead).
++    fn chat(&mut self, ids: Vec<u32>, h: &[u32], s: &[u32], live: &mut term::Live, client: Option<&TcpStream>) -> anyhow::Result<(Vec<u32>, Vec<f32>, usize)> {
+         let keep = if ids.starts_with(h) { h.len() } else {
+             let at = ids.iter().zip(h).position(|(a, b)| a != b).unwrap_or(ids.len().min(h.len()));
+             crate::detail!("chat: no history prefix ({} prompt ids, {} history ids, first difference at {at}): nothing is reused or saved", ids.len(), h.len());
+@@ -670,7 +671,10 @@ impl Runner<'_> {
+                 term::reused(reused);
+                 (m.prefill_with(&ids[reused..], term::prefilled)?, reused)
+             }
+-            Runner::Gpu(g) => g.prefill_cached(&ids, sys, keep)?,
++            Runner::Gpu(g) => g.prefill_cached_with(&ids, sys, keep, &mut |_| match client {
++                Some(c) if serve::gone(c) => Err(serve::Cancelled.into()),
++                _ => Ok(()),
++            })?,
+             Runner::Slot(c) => c.chat(&ids, sys, keep)?,
+             _ => { self.reset()?; term::reused(0); (self.prefill(&ids)?, 0) }
+         };
+@@ -4137,7 +4141,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
+                             (ids, logits)
+                         }
+                         None => {
+-                            let (ids, logits, _) = r.chat(tok.encode(&prompt)?, &tok.encode(&tpl.prompt(jinja.as_ref(), &msgs, &[], think, engine.preserve_thinking, false)?)?, &[], &mut _live)?;
++                            let (ids, logits, _) = r.chat(tok.encode(&prompt)?, &tok.encode(&tpl.prompt(jinja.as_ref(), &msgs, &[], think, engine.preserve_thinking, false)?)?, &[], &mut _live, None)?;
+                             (ids, logits)
+                         }
+                     },
+@@ -6856,6 +6860,8 @@ impl Serving {
+                     let (started, mut t0) = (Instant::now(), Instant::now());
+                     let res: Vec<anyhow::Result<(Vec<f32>, usize)>> = {
+                         let mut between = |g: &mut GpuModel| {
++                            // A prompt alone stops here when its client left; batched prompts share forwards and go on.
++                            if let [(_, Job::Chat { gone, .. })] = &adm[..] && gone.load(Relaxed) { return Err(serve::Cancelled.into()); }
+                             {
+                                 let mut st = self.stats.lock().unwrap();
+                                 for (sl, _) in &adm { st.slot_list[*sl].advance(g.slot_position(*sl)); }
+@@ -8047,7 +8053,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
+                         (p.ids.clone(), logits, reused)
+                     }
+                     None => r.chat(ids.clone(), &hist_ids,
+-                                   if system.is_empty() { &[] } else { &sys_ids }, &mut _live)?,
++                                   if system.is_empty() { &[] } else { &sys_ids }, &mut _live, Some(&w))?,
+                 });
+                 let (chat_ids, chat_logits, chat_cached) = if progress {
+                     let first = chunk(json!({"role": "assistant", "content": null}), None);
+diff --git a/src/serve.rs b/src/serve.rs
+index 7b0f799..abdb983 100644
+--- a/src/serve.rs
++++ b/src/serve.rs
+@@ -238,6 +238,13 @@ pub fn gone(c: &std::net::TcpStream) -> bool {
+     match r { Ok(n) => n == 0, Err(e) => e.kind() != std::io::ErrorKind::WouldBlock }
+ }
+ 
++/// The client left while its prompt was being read: a `between` callback returns this, and `prefill_cached` stops at
++/// that chunk boundary and keeps what was read.
++#[derive(Debug)]
++pub struct Cancelled;
++impl std::fmt::Display for Cancelled { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("client closed the connection") } }
++impl std::error::Error for Cancelled {}
++
+ /// The longest time a stream sends nothing.
+ const KEEP: std::time::Duration = std::time::Duration::from_secs(15);
+ 
+-- 
+2.47.3
+

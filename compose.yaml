@@ -1,0 +1,91 @@
+# All options: .env.example
+name: coding-agent-kit
+
+x-logging: &logging
+  driver: json-file
+  options: {max-size: 10m, max-file: "3"}
+
+services:
+  llm:
+    build:
+      context: ./llm
+      additional_contexts:
+        patches: ./patches
+      args:
+        STRATA_REF: ${STRATA_REF:-6204c2edd0159ebd983fb3fbc692f23f9556945d}
+        STRATA_PATCHES: ${STRATA_PATCHES:-1}
+    image: codingkit/llm
+    container_name: coding-agent-llm
+    restart: unless-stopped
+    devices: [/dev/dri]
+    volumes:
+      - ${MODELS_DIR:-./models}:/models
+      - cache:/cache
+      - usage:/usage
+    env_file: .env  # must exist: without your settings the default model (35 GB) would be downloaded
+    environment:  # empty means unset; the defaults live in llm/entrypoint.sh
+      MODEL: ${MODEL:-}
+      PROFILE: ${PROFILE:-}
+      FORCE: ${FORCE:-}
+      CTX: ${CTX:-}
+      TWO_AGENT_SYSTEM: ${TWO_AGENT_SYSTEM:-}
+      KV: ${KV:-}
+      MTP: ${MTP:-}
+      KV_HOST: ${KV_HOST:-}
+      CHUNK: ${CHUNK:-}
+      QSA_GATHER: ${QSA_GATHER:-}
+      VRAM_MARGIN: ${VRAM_MARGIN:-}
+      THREADS: ${THREADS:-}
+      DEVICE: ${DEVICE:-}
+      EXTRA_ARGS: ${EXTRA_ARGS:-}
+      API_KEY: ${API_KEY:-}
+      DOWNLOAD: ${DOWNLOAD:-}
+      CALIBRATE: ${CALIBRATE:-}
+      HF_TOKEN: ${HF_TOKEN:-}
+      PORT: ${PORT:-}  # only for the printed pi config
+    healthcheck:
+      test: [CMD, curl, -fsS, -m, "5", -o, /dev/null, "http://127.0.0.1:8080/health"]
+      interval: 10s
+      timeout: 10s
+      retries: 3
+      start_period: 3h  # a first start downloads 35 GB and calibrates; a success ends it early
+    logging: *logging
+
+  proxy:
+    build: ./proxy
+    image: codingkit/proxy
+    container_name: coding-agent-proxy
+    restart: unless-stopped
+    ports: ["0.0.0.0:${PORT:-8080}:8080"]  # 8082 (captured prompts and replies) stays unpublished
+    environment:
+      TWO_AGENT_SYSTEM: ${TWO_AGENT_SYSTEM:-}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: *logging
+
+  monitor:
+    build: ./monitor
+    image: codingkit/monitor
+    container_name: coding-agent-monitor
+    restart: unless-stopped
+    ports: ["0.0.0.0:${MONITOR_PORT:-8081}:8081"]
+    volumes: ["usage:/usage:ro"]
+    environment:
+      API_KEY: ${API_KEY:-}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: *logging
+
+  smoke:
+    profiles: [tools]
+    image: python:3.13-alpine
+    volumes: ["./tests/smoke_test.py:/smoke_test.py:ro"]
+    environment:
+      API_KEY: ${API_KEY:-}
+    command: [python, -I, /smoke_test.py, "http://proxy:8080"]
+
+volumes:
+  cache:
+  usage:

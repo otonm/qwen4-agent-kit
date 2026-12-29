@@ -1,0 +1,1047 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LLM monitor</title>
+<style>
+:root { color-scheme: light dark;
+  --bg: light-dark(#eceef2, #0f1115); --card: light-dark(#fff, #181b20); --fg: light-dark(#1a1e25, #d6dae1); --head: light-dark(#0b0e13, #fff);
+  --mute: light-dark(#566070, #9aa3b0); --line: light-dark(#d5d9e1, #2a2f38); --acc: light-dark(#1f62d0, #5b9bff); --ok: light-dark(#1d7a35, #5fc774);
+  --warn: light-dark(#8a5000, #ffb545); --bad: light-dark(#b8232c, #ff6b6b); --warnbg: light-dark(#fff0d2, #33270f); --badbg: light-dark(#fde4e4, #3b1719);
+  --t1: light-dark(#d2e1fb, #22375c); --t2: light-dark(#fae4b4, #453613); --plot: light-dark(#f5f6f9, #1d2128); }
+:root[data-theme=light] { color-scheme: light; }
+:root[data-theme=dark] { color-scheme: dark; }
+* { box-sizing: border-box; }
+body { margin: 0 auto; max-width: 1800px; padding: 6px; background: var(--bg); color: var(--fg); font: 12.5px/1.4 system-ui, sans-serif; overflow-wrap: anywhere; }
+h1 { font-size: 16px; margin: 0; color: var(--head); }
+h2 { font-size: 12.5px; margin: 0 0 4px; color: var(--head); }
+h3 { font-size: 12px; margin: 0 0 2px; }
+p { margin: 4px 0; }
+header, section, details { background: var(--card); border: 1px solid var(--line); border-radius: 3px; padding: 7px 9px; margin-bottom: 6px; min-width: 0; }
+header { position: relative; }
+header .top { padding-right: 90px; }
+.head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 2px; }
+.head h2 { margin: 0; }
+.ranges { display: flex; gap: 3px; }
+.ranges button { width: 27px; height: 27px; padding: 0; font-size: 11px; color: var(--mute); }
+.ranges button[aria-pressed=true] { background: var(--acc); border-color: var(--acc); color: var(--card); font-weight: 700; }
+#theme { position: absolute; top: 7px; right: 9px; width: 82px; }
+.grid { display: grid; gap: 6px; margin-bottom: 6px; grid-template-columns: repeat(auto-fit, minmax(min(330px, 100%), 1fr)); }
+.grid > section { margin: 0; }
+.sub { display: grid; gap: 8px 14px; grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr)); }
+@media (min-width: 1100px) { .sub { grid-template-columns: repeat(5, minmax(0, 1fr)); } }
+.top { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; }
+.state { min-width: 7.5em; text-align: center; font-weight: 700; border: 1px solid; border-radius: 3px; padding: 0 8px; color: var(--mute); }
+.state.ok { color: var(--ok); } .state.busy { color: var(--acc); } .state.wait { color: var(--warn); } .state.bad { color: var(--bad); }
+.note { padding: 8px 10px; border-radius: 6px; margin: 8px 0 0; border: 1px solid; }
+.note.warn { background: var(--warnbg); border-color: var(--warn); }
+.note.bad { background: var(--badbg); border-color: var(--bad); }
+#link:not(:empty) { margin-bottom: 10px; }
+.stale section { border-style: dashed; border-color: var(--bad); }
+dl { display: grid; gap: 1px; margin: 5px 0 0; }
+dl div { display: flex; justify-content: space-between; gap: 14px; break-inside: avoid; white-space: nowrap; }
+.hw { display: grid; gap: 18px 32px; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); }
+.hw.cards { grid-template-columns: minmax(0, 1fr); }
+.hw + .hw { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 10px; }
+.hw > div { min-width: 0; }
+.cores { display: flex; gap: 2px; }
+.cores span { flex: 1 1 0; min-width: 0; height: 28px; display: flex; align-items: flex-end; background: var(--line); border-radius: 2px; overflow: hidden; }
+.cores i { display: block; width: 100%; background: var(--acc); }
+.bar.stack { display: flex; }
+.bar.stack i.cache { background: var(--ok); }
+.key { display: inline-block; width: 10px; height: 10px; border-radius: 2px; background: var(--line); margin-right: 4px; }
+.key.used { background: var(--acc); } .key.cache { background: var(--ok); }
+dd.warntext { color: var(--warn); }
+.gpu { --cols: 5; }
+@media (max-width: 1340px) { .gpu { --cols: 3; } }
+@media (max-width: 900px) { .gpu { --cols: 2; } }
+@media (max-width: 600px) { .gpu { --cols: 1; } }
+.meters { display: grid; column-gap: 32px; grid-template-columns: repeat(var(--cols, 2), minmax(0, 1fr)); }
+@media (max-width: 600px) { .meters { grid-template-columns: minmax(0, 1fr); } }
+@media (min-width: 901px) and (max-width: 1200px) { .lanes.two .meters { grid-template-columns: minmax(0, 1fr); } }
+.gpu dl { display: block; columns: var(--cols); column-gap: 32px; }
+.gpu dl div { margin-bottom: 1px; }
+/* The same rows in all three blocks, so that their bars and values line up. */
+.line { height: 20px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; margin: 0; }
+.extra { height: 36px; display: flex; flex-direction: column; justify-content: flex-end; }
+.legend { display: flex; gap: 14px; white-space: nowrap; overflow: hidden; }
+.foot { height: 36px; overflow: hidden; margin: 6px 0 0; line-height: 1.3; }
+dt, .mute, small { color: var(--mute); }
+dt { overflow: hidden; text-overflow: ellipsis; }
+dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; flex: none; max-width: 75%; overflow: hidden; text-overflow: ellipsis; }
+.lab { display: flex; justify-content: space-between; gap: 0 10px; margin-top: 6px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.lab > :first-child { overflow: hidden; text-overflow: ellipsis; }
+.lab > :last-child { flex: none; max-width: 80%; overflow: hidden; text-overflow: ellipsis; }
+.lab .full { color: var(--warn); font-weight: 700; }
+.bar { height: 7px; background: var(--line); border-radius: 2px; overflow: hidden; }
+.bar i { display: block; height: 100%; background: var(--acc); }
+.bar.warn i { background: var(--warn); }
+.warntext { color: var(--warn); font-weight: 700; }
+.big { font-size: 16px; font-weight: 600; line-height: 22px; height: 22px; margin: 2px 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.big.alarm { background: var(--badbg); color: var(--bad); border-radius: 4px; padding: 0 6px; }
+svg { display: block; width: 100%; height: 48px; background: var(--plot); border-bottom: 1px solid var(--line); }
+svg path { fill: none; stroke: var(--c, var(--acc)); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+.scroll { overflow: auto; height: 360px; }
+/* Collapsed borders scroll away under a sticky header, a shadow does not. */
+.scroll thead, .scrollbox thead { position: sticky; top: 0; z-index: 1; background: var(--card); box-shadow: 0 1px var(--line); }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { padding: 2px 7px; text-align: right; white-space: nowrap; border-bottom: 1px solid var(--line); overflow-wrap: normal; }
+th:first-child, td:first-child, #requests th:nth-child(2), #requests td:nth-child(2) { text-align: left; }
+#requests { table-layout: fixed; min-width: 1060px; }
+#requests th, #requests td { overflow: hidden; text-overflow: ellipsis; }
+#requests th:first-child { width: 165px; } #requests th:nth-child(2) { width: 215px; } #requests th:nth-last-child(-n+4) { width: 108px; }
+tr.length { background: var(--warnbg); } tr.bad { background: var(--badbg); }
+summary { cursor: pointer; font-weight: 700; }
+pre { white-space: pre-wrap; word-break: break-all; font-size: 12px; }
+button { font: inherit; font-size: 11.5px; color: var(--acc); background: var(--card); border: 1px solid var(--line); border-radius: 3px; padding: 1px 7px; cursor: pointer; }
+button:hover { border-color: var(--acc); }
+.lanes { display: grid; gap: 6px; grid-template-columns: repeat(var(--lanes, 1), minmax(0, 1fr)); margin-bottom: 6px; }
+.lanes > section { margin: 0; }
+@media (max-width: 900px) { .lanes { grid-template-columns: minmax(0, 1fr); } }
+.lanes > section.cutoff { border-color: var(--bad); box-shadow: 0 0 0 1px var(--bad); }
+#live h3 { margin-top: 6px; }
+#live details { padding: 4px 8px; margin: 3px 0; }
+.scrollbox, .out, .toks { overflow-y: auto; border: 1px solid var(--line); border-radius: 2px; padding: 4px 8px; }
+.toks { max-height: 320px; }
+/* No padding: a sticky header would stop below it, and the rows would show in the gap. */
+.cached { height: 130px; padding: 0; margin-top: 6px; } .coming { height: 450px; } .out { height: 300px; overflow-anchor: none; }
+.facts { --f: 4; display: block; columns: var(--f); column-gap: 32px; }
+.facts div { margin-bottom: 1px; }
+.lanes.two .facts { --f: 2; }
+@media (max-width: 1000px) { .facts { --f: 2; } }
+@media (max-width: 600px) { .facts, .lanes.two .facts { --f: 1; } .told { height: 72px; } }
+.told { height: 54px; overflow-y: auto; margin-top: 6px; }
+.told p { margin: 0; }
+.txt { white-space: pre-wrap; font: 12px/1.4 ui-monospace, monospace; }
+.msg { border-top: 1px solid var(--line); padding: 4px 0; }
+.msg:first-child { border-top: 0; }
+.kind { font-size: 11.5px; font-weight: 700; color: var(--mute); margin-top: 4px; }
+.seg.think .txt { color: var(--mute); font-style: italic; border-left: 3px dotted var(--mute); padding-left: 8px; }
+.seg.tool .txt, .call { border-left: 3px solid var(--acc); padding-left: 8px; }
+.showtok .out .txt span:nth-child(odd), .toks span:nth-child(odd) { background: var(--t1); color: var(--fg); }
+.showtok .out .txt span:nth-child(even), .toks span:nth-child(even) { background: var(--t2); color: var(--fg); }
+.showids .toks span::after { content: "‹" attr(data-id) "›"; font: 10px ui-monospace, monospace; }
+#requests:not(.two) .agent { display: none; }
+#failures { height: 24px; overflow: hidden; }
+#opened:not(:empty) { border-top: 2px solid var(--acc); margin-top: 8px; padding-top: 4px; }
+</style>
+<script>
+// "system" is stored as nothing. Without storage (private window) the button works until the page is reloaded.
+const THEMES = { system: '◐ System', light: '☀ Light', dark: '☾ Dark' };
+function setTheme(name, save) {
+  if (!Object.hasOwn(THEMES, name)) name = 'system';
+  if (name === 'system') delete document.documentElement.dataset.theme;
+  else document.documentElement.dataset.theme = name;
+  if (save) try { name === 'system' ? localStorage.removeItem('theme') : localStorage.setItem('theme', name); } catch { /* not allowed */ }
+  return name;
+}
+let theme = 'system';
+try { theme = setTheme(localStorage.getItem('theme')); } catch { /* not allowed */ }
+</script>
+</head>
+<body>
+<noscript>This page needs JavaScript.</noscript>
+<div id="link" role="alert"></div>
+<header>
+  <div class="top"><h1 id="model">LLM monitor</h1><span id="state" class="state" role="status">connecting</span></div>
+  <button id="theme"></button>
+  <div id="info" class="top mute"></div>
+  <div id="alerts" role="alert"></div>
+</header>
+<main>
+  <div class="grid">
+    <section><h2>Now</h2><div id="now"></div></section>
+    <section><h2>Context window</h2><div id="context"></div></section>
+  </div>
+  <section><div class="head"><h2>Speed and load history</h2><div class="ranges" id="ranges" role="group" aria-label="Time range of the charts"></div></div><div id="charts" class="sub"></div></section>
+  <section><h2>Hardware</h2><div id="hardware"></div></section>
+  <div class="grid">
+    <section id="cachecard" hidden><h2>Conversation cache</h2><div id="cache"></div></section>
+    <section><h2>Engine</h2><div id="engine"></div></section>
+    <section><h2>Totals since the server started</h2><div id="totals"></div></section>
+  </div>
+  <div id="live">
+    <div class="top">
+      <label><input type="checkbox" id="showtok"> show tokens</label>
+      <label><input type="checkbox" id="showids"> show token ids of prompt messages</label>
+    </div>
+    <p><small>Reply pieces are what the server streams, normally one token each; tool calls arrive in larger blocks.</small></p>
+    <div id="livenote" role="status"></div>
+    <div id="panels" class="lanes"></div>
+  </div>
+  <section>
+    <h2>Requests (newest first)</h2>
+    <div id="failures"></div>
+    <div class="scroll" tabindex="0" role="region" aria-label="Requests table">
+      <table id="requests">
+        <thead><tr><th>Time</th><th>State</th><th class="agent">Agent</th><th class="waited">Waited</th><th>Messages</th><th>Prompt</th><th>Cached</th><th>Reply</th><th>Prefill time</th><th>Prefill tok/s</th><th>Decode time</th><th>Decode tok/s</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <p><small>Press a time to open the prompt and the reply: the proxy keeps the text of the last 20 requests until it restarts. Older rows come from the server's own log, which has no text<span id="oldlog"> and no requests that were still waiting or running when they were interrupted</span>.</small></p>
+    <div id="opened"></div>
+  </section>
+</main>
+<details id="raw"><summary>Raw JSON</summary><pre></pre></details>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+function showTheme() {
+  const names = Object.keys(THEMES), next = names[(names.indexOf(theme) + 1) % names.length];
+  $('theme').textContent = THEMES[theme];
+  $('theme').title = `Colours: ${theme}. Press for ${next}.`;
+  $('theme').setAttribute('aria-label', $('theme').title);
+  $('theme').onclick = () => { theme = setTheme(next, true); showTheme(); };
+}
+showTheme();
+const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const has = Number.isFinite;
+// Formatters return null for a missing value, so callers can leave the row out.
+const num = (v, d = 0) => has(v) ? v.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d }) : null;
+const unit = (v, u, d = 0) => has(v) ? num(v, d) + u : null;
+const pct = v => unit(v, '%', 1);
+const gib = v => unit(has(v) ? v / 2 ** 30 : v, ' GiB', 1);
+// "2.3 of 15.6 GiB (15.0%)"
+const share = (a, b, u = ' GiB', by = 2 ** 30) => has(a) && b > 0 ? `${num(a / by, 1)} of ${num(b / by, 1)}${u} (${pct(100 * a / b)})` : null;
+const of = (a, b) => a != null && b != null ? `${a} of ${b}` : a ?? (b != null ? `– of ${b}` : null);
+const dur = s => {
+  if (!has(s) || s < 0) return null;
+  if (s < 60) return num(s, s < 10 ? 1 : 0) + ' s';
+  s = Math.round(s);
+  const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+  return d ? `${d} d ${h} h` : h ? `${h} h ${m} min` : `${m} min ${s % 60} s`;
+};
+const time = t => {
+  if (!has(t)) return null;
+  const d = new Date(t * 1000);
+  return d.toDateString() === new Date().toDateString() ? d.toLocaleTimeString() : d.toLocaleString();
+};
+const ratio = (a, b) => has(a) && has(b) && b > 0 ? a / b : null;
+
+// Updates the DOM in place, so that selection and scroll survive.
+function patch(to, from) {
+  const old = [...to.childNodes], next = [...from.childNodes];
+  next.forEach((n, i) => {
+    const o = old[i];
+    if (!o) to.append(n);
+    else if (o.nodeName !== n.nodeName) o.replaceWith(n);
+    else if (n.nodeType === 3) { if (o.data !== n.data) o.data = n.data; }
+    else {
+      for (const { name } of [...o.attributes]) if (!n.hasAttribute(name)) o.removeAttribute(name);
+      for (const { name, value } of n.attributes) if (o.getAttribute(name) !== value) o.setAttribute(name, value);
+      patch(o, n);
+    }
+  });
+  old.slice(next.length).forEach(o => o.remove());
+}
+const setHtml = (e, html) => {
+  if (e.html === html) return;
+  const t = document.createElement('template');
+  t.innerHTML = e.html = html;
+  patch(e, t.content);
+};
+const set = (id, html) => setHtml($(id), html);
+const none = text => `<p class="mute">${text}</p>`;
+function dl(rows, empty = 'No data.') {
+  const h = rows.filter(r => r[1] != null && r[1] !== '').map(([k, v, warn]) => `<div><dt>${esc(k)}</dt><dd${warn ? ' class="warntext"' : ''}>${esc(v)}</dd></div>`).join('');
+  return h ? `<dl>${h}</dl>` : empty && none(empty);
+}
+// All rows, with a dash for a missing value: the block keeps its size.
+const fixed = (rows, cls = '') => `<dl class="${cls}">` + rows.map(([k, v, warn]) => `<div><dt>${esc(k)}</dt><dd${warn ? ' class="warntext"' : ''}>${esc(v ?? '–')}</dd></div>`).join('') + '</dl>';
+function bar(label, used, total, text, warn, role = 'meter') {
+  if (!has(used) || !(total > 0)) [used, total, text] = [0, 1, '–'];
+  const p = Math.min(100, Math.max(0, 100 * used / total));
+  return `<div class="lab"><span title="${esc(label)}">${esc(label)}</span><span${warn ? ' class="full"' : ''}>${esc(text)}</span></div>
+    <div class="bar${warn ? ' warn' : ''}" role="${role}" aria-label="${esc(label)}" aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="${used}" aria-valuetext="${esc(text)}"><i style="width:${p}%"></i></div>`;
+}
+
+function stateOf(d, s) {
+  if (!d.online) return ['offline', 'bad'];
+  if (s.loading || s.state === 'loading' || d.health?.status === 'loading') return ['loading', 'wait'];
+  if (s.unloaded || d.health?.unloaded || d.health?.status === 'no model') return ['unloaded', 'wait'];
+  if (s.state === 'reading') return ['reading', 'busy'];
+  if (s.state === 'generating') return ['generating', 'busy'];
+  return d.stats ? ['idle', 'ok'] : ['unknown (no statistics)', 'wait'];
+}
+
+let lanes = 1, data = null;
+const both = () => lanes === 2 ? ' (both agents together)' : '';
+
+function header(d, s) {
+  const name = s.model || d.health?.model || (d.online ? 'No model loaded' : 'LLM server');
+  if ($('model').textContent !== name) $('model').textContent = document.title = name;
+  const [text, cls] = stateOf(d, s);
+  if ($('state').textContent !== text) $('state').textContent = text;
+  $('state').className = 'state ' + cls;
+  set('info', [['Uptime', dur(s.uptime_s)], ['Engine', d.props?.build_info], ['Backend', s.backend], ['Device', s.device]]
+    .filter(r => r[1]).map(([k, v]) => `<span>${k}: ${esc(v)}</span>`).join(''));
+  let a = '';
+  if (d.restarts > 0) a += `<div class="note warn"><b>Warning: the server restarted ${num(d.restarts)} ${d.restarts === 1 ? 'time' : 'times'}</b> since the monitor started${has(d.last_restart) ? `, last at ${esc(time(d.last_restart))}` : ''}.</div>`;
+  if (!d.online) a += `<div class="note bad"><b>Server offline.</b> ${esc(d.error || '')}<p>It may still be downloading, calibrating or loading: see <code>docker compose logs -f llm</code>.</p></div>`;
+  else if (d.error) a += `<div class="note warn">${esc(d.error)}</div>`;
+  if (lanes === 2 && d.slots?.n_slots === 1) a += '<div class="note warn"><b>Warning: only one agent fits in the GPU memory</b>, so requests take turns.</div>';
+  set('alerts', a);
+}
+
+function now(d, s, h) {
+  const [state] = stateOf(d, s), running = list(s.active), a = running.find(x => x.state === 'reading') ?? running.find(x => x.state === 'generating');
+  const read = a ? (has(a.cached_tokens) ? a.cached_tokens + a.read_tokens : null) : state === 'reading' ? s.live_prompt_read : null;
+  const total = a ? a.prompt_tokens : state === 'reading' ? s.live_prompt : null;
+  const reading = state === 'reading', tps = reading ? s.live_prefill_tok_s : state === 'generating' ? (h.decode_tps || []).findLast(has) : null;
+  const title = { reading: 'Reading the prompt (prefill)', generating: 'Generating a reply', idle: 'Waiting for a request', loading: 'Loading the model', unloaded: 'No model in memory' }[state] ?? 'No live data';
+  set('now', `<p class="big">${title}</p>`
+    + bar('Prompt read', read, total, `${num(read)} of ${num(total)} tokens (${pct(100 * read / total)})`, false, 'progressbar')
+    + fixed([['Speed' + both(), tps > 0 ? unit(tps, ' tok/s', reading ? 0 : 1) : null],
+      ['Time remaining for the prompt (at most)', reading && tps > 0 && total > 0 && has(read) ? '~' + dur(Math.max(0, total - read) / tps) : null],
+      ['Reply tokens so far' + both(), state === 'generating' ? num(s.live_tokens) : null],
+      ['Open requests, with the running one', num(d.health?.waiting)], ['Busy slots', of(num(s.busy), num(s.slots))]]));
+}
+
+// The patched engine lists its requests with the proxy's tag: then nothing has to be guessed.
+const exact = () => Array.isArray(data?.stats?.active);
+const activeOf = r => r.tag && !r.end && exact() ? list(data.stats.active).find(a => a.tag === r.tag) : undefined;
+// A prompt that was not read to its end is logged with its time as decode time.
+const logLines = () => list(data?.requests ?? data?.stats?.recent).map(h => h.read_tokens > 0 && !h.completion_tokens && !h.prefill_ms ? { ...h, prefill_ms: h.decode_ms, decode_ms: null } : h);
+
+function context(d, s) {
+  let out = '', fullest = null;
+  const slots = list(d.slots?.slots);
+  for (const x of slots) {
+    // While processing, n_cache_tokens still describes the previous conversation.
+    let used = x.is_processing ? x.n_prompt_tokens : x.n_cache_tokens;
+    const a = x.is_processing && has(x.id) ? list(s.active).find(a => a.slot === x.id && a.state !== 'queued') : null;
+    const lane = a?.tag ? liveRequests.find(r => r.tag === a.tag)?.lane : null;
+    if (has(a?.prompt_tokens) && has(a.reply_tokens)) used = a.prompt_tokens + a.reply_tokens;
+    // live_tokens counts the replies of all slots, so it belongs to this one only if it is the only one.
+    else if (x.is_processing && s.state === 'generating' && slots.length === 1 && has(s.live_tokens)) used += s.live_tokens;
+    const r = ratio(used, x.n_ctx);
+    const full = r > .9;
+    if (r > (fullest ?? -1)) fullest = r;
+    out += bar(`Slot ${num(x.id) ?? ''}: ${!x.is_processing ? 'kept for the next turn' : lanes !== 2 ? 'this request' : has(lane) ? `the request of Agent ${lane + 1}` : 'a running request'}`, used, x.n_ctx, `${full ? 'nearly full: ' : ''}${num(used)} of ${num(x.n_ctx)} tokens (${pct(100 * r)})`, full);
+  }
+  if (lanes === 2 && !exact()) out += '<p><small>Two agents: Strata picks the slot of each request itself, so a slot number is not an agent number.</small></p>';
+  // Before the model is loaded there are no slots yet.
+  for (let i = slots.length; i < lanes; i++) out += bar(`Slot ${i}`, null, null);
+  set('context', `<p class="big">${fullest == null ? 'Not known yet' : `${pct(100 * fullest)} full${slots.length > 1 ? ' (the fuller slot)' : ''}`}</p>` + out + fixed([['Configured context', unit(s.ctx || d.health?.max_context, ' tokens')], ['Trained maximum', unit(d.props?.n_ctx_train, ' tokens')]]));
+}
+
+// Colours that are readable on both backgrounds.
+const COLORS = { decode_tps: ['#1d7a35', '#5fc774'], prefill_tps: ['#8f6b00', '#ffd34d'], gpu_busy: ['#c2500a', '#ff8a3d'], vram_used: ['#1f62d0', '#5b9bff'], power_w: ['#c22f36', '#ff6b6b'],
+  temp_c: ['#bf2a70', '#ff5fa2'], ram_used: ['#7440c9', '#b17cff'], cpu_pct: ['#0b7d73', '#4fd1c5'], sclk_mhz: ['#66720a', '#c0ca33'], disk_read_bps: ['#52636c', '#90a4ae'] };
+const CHARTS = [
+  ['decode_tps', 'Decode speed', v => unit(v, ' tok/s', 1)],
+  ['prefill_tps', 'Prefill speed', v => unit(v, ' tok/s')],
+  ['gpu_busy', 'GPU busy', pct, 100],
+  ['vram_used', 'VRAM used', gib],
+  ['power_w', 'GPU power', v => unit(v, ' W')],
+  ['temp_c', 'GPU temperature', v => unit(v, ' °C')],
+  ['ram_used', 'RAM used', gib],
+  ['cpu_pct', 'CPU use', pct, 100],
+  // Only with a backend that reports them.
+  ['sclk_mhz', 'Shader clock', v => unit(v, ' MHz'), 0, v => v.some(has)],
+  ['disk_read_bps', 'Disk read', v => mbs(v), 0, v => v.some(has)],
+];
+const mbs = v => unit(has(v) ? v / 1e6 : null, ' MB/s', 1);
+// The charts have their own, condensed history: the longer the range, the rarer a new point.
+const RANGES = [[60, '1m'], [300, '5m'], [1800, '30m'], [3600, '1h'], [43200, '12h']];
+let range = 300, past = null, pastTimer;
+try { if (RANGES.some(r => r[0] === Number(localStorage.getItem('range')))) range = Number(localStorage.getItem('range')); } catch { /* not allowed */ }
+for (const [seconds, label] of RANGES) {
+  const b = document.createElement('button');
+  b.textContent = label;
+  b.title = `Show the last ${label}`;
+  b.setAttribute('aria-pressed', seconds === range);
+  b.onclick = () => {
+    range = seconds;
+    try { localStorage.setItem('range', range); } catch { /* not allowed */ }
+    for (const x of $('ranges').children) x.setAttribute('aria-pressed', x === b);
+    pollPast();
+  };
+  $('ranges').append(b);
+}
+async function pollPast() {
+  clearTimeout(pastTimer);
+  const wanted = range;
+  try {
+    const r = await fetch(`/api/history/${wanted}`, { cache: 'no-store', signal: AbortSignal.timeout(8000) });
+    if (r.ok && wanted === range) { past = await r.json(); charts(data?.history || {}); }
+  } catch { /* the page already says that the monitor does not answer; the charts keep what they show */ }
+  // A newer call, from a button, has its own timer.
+  if (wanted === range) { clearTimeout(pastTimer); pastTimer = setTimeout(pollPast, document.hidden ? 15000 : Math.min(15, Math.max(1, wanted / 300)) * 1000); }
+}
+
+function charts(h) {
+  const p = past || { range, now: 0, t: [], max: {} }, t = p.t, step = Math.max(1, p.range / 300), label = RANGES.find(r => r[0] === p.range)?.[1];
+  set('charts', CHARTS.filter(([key, , , , when]) => !when || when(h[key] || [])).map(([key, name, fmt, scale]) => {
+    const v = p[key] || [], max = p.max[key], cur = fmt((h[key] || []).at(-1)) ?? '–';
+    let path = '', last = null;
+    v.forEach((y, i) => {
+      if (!has(y)) return;
+      const at = `${Math.max(0, 300 * (1 - (p.now - t[i]) / p.range)).toFixed(1)} ${(58 - 56 * Math.min(1, y / (scale || max || 1))).toFixed(1)}`;
+      // A missing value or a time without the monitor is a gap in the line.
+      path += last != null && i - last === 1 && t[i] - t[last] < 2.5 * step + 1 ? `L${at}` : `M${at}h0`;
+      last = i;
+    });
+    const note = has(max) ? `max ${fmt(max)}${scale ? `, scale 0–${scale}%` : ''}` : 'no readings';
+    return `<div style="--c:light-dark(${COLORS[key]})"><div class="lab"><h3>${name}${key === 'decode_tps' && lanes === 2 ? ' (both agents)' : ''}</h3><b>${cur}</b></div>
+      <svg viewBox="0 0 300 60" preserveAspectRatio="none" role="img" aria-label="${name}: now ${cur}, ${note}"><path d="${path}"/></svg>
+      <div class="lab"><small>${note}</small><small>last ${label}</small></div></div>`;
+  }).join(''));
+}
+
+const ghz = v => has(v) ? num(v / 1000, 2) + ' GHz' : null;
+const celsius = v => unit(v, ' °C', 1);
+const percentBar = (label, v) => bar(label, v, 100, pct(v));
+const block = (title, line, body, cls = '') => `<div class="${cls}"><h3>${esc(title)}</h3>${line}${body}</div>`;
+const line = (text, cls = 'mute') => `<p class="line ${cls}" title="${esc(text)}">${esc(text) || '&nbsp;'}</p>`;
+const foot = (text, warn) => `<p class="foot${warn ? ' warntext' : ''}"><small${warn ? ' class="warntext"' : ''}>${text}</small></p>`;
+
+function cpuBlock(c, y) {
+  const name = c.name ?? y.cpu, threads = c.threads ?? y.threads, f = c.freq_mhz || {};
+  const cores = Array.isArray(c.per_core) ? c.per_core : [];
+  const load = Array.isArray(c.load) && c.load.length === 3 && c.load.every(has) ? c.load.map(v => num(v, 2)).join(', ') : null;
+  const freq = has(f.avg) ? ghz(f.avg) + (has(f.min) && has(f.max) ? ` (${ghz(f.min)} to ${ghz(f.max)})` : '') : null;
+  const rows = [['Load (1, 5, 15 min)', load], ['Steal (taken by the hypervisor)', pct(c.steal_pct), c.steal_pct > 5],
+    ['Waiting for the disk (iowait)', pct(c.iowait_pct)], ['Pressure (tasks waiting for a CPU)', pct(c.pressure_pct)]];
+  for (const row of [['Frequency, average', freq], ['Temperature', celsius(c.temp_c)], ['Power', unit(c.power_w, ' W', 1)]]) if (row[1]) rows.push(row);
+  return block('CPU', line([name, has(threads) && plural(threads, 'thread')].filter(Boolean).join(', ')),
+    percentBar('Total use', c.usage_pct ?? y.cpu_pct)
+    + `<div class="extra"><div class="cores" role="img" aria-label="Use per core: ${cores.map(v => pct(v) ?? 'no reading').join(', ')}">`
+    + cores.map((v, i) => `<span title="core ${i}: ${pct(v) ?? 'no reading'}"><i style="height:${has(v) ? Math.min(100, Math.max(0, v)) : 0}%"></i></span>`).join('') + '</div></div>'
+    + fixed(rows)
+    + foot(c.hidden_by_vm === true && rows.length === 4 ? 'Frequency, temperature and power are hidden by the virtual machine: only the host can see them.' : ''));
+}
+
+function memoryBlock(m, y, s) {
+  const total = m.total ?? y.ram_total, used = m.used ?? y.ram_used, text = share(used, total) ?? '–';
+  const part = (cls, v) => `<i class="${cls}" style="width:${has(v) && total > 0 ? 100 * v / total : 0}%"></i>`;
+  return block('Memory', line(has(m.swap_total) ? `${gib(total) ?? '–'} RAM, ${m.swap_total > 0 ? gib(m.swap_total) : 'no'} swap` : ''),
+    `<div class="lab"><span>System RAM</span><span>${text}</span></div>
+      <div class="bar stack" role="img" aria-label="System RAM: ${text}${has(m.cached) ? `, ${gib(m.cached)} cached` : ''}">${part('used', used)}${part('cache', has(m.cached) ? Math.max(0, Math.min(m.cached, total - used)) : null)}</div>
+      <div class="extra"><div class="legend"><small><span class="key used"></span>used</small><small><span class="key cache"></span>cache ${gib(m.cached) ?? '–'}</small><small><span class="key"></span>free</small></div></div>`
+    + fixed([['Available (free and cache)', gib(m.available)], ['Swap used', share(m.swap_used, m.swap_total)],
+      ['Server RSS of its RAM cap', share(y.rss, s.ram_cap) ?? gib(y.rss)], ['Pressure (tasks waiting for memory)', pct(m.pressure_pct)]])
+    + foot('The cache holds the experts of the model that are not in the GPU, so a big cache is good.'));
+}
+
+function diskBlock(hw, s, h) {
+  const disks = list(hw.disks), sum = k => disks.some(x => has(x[k])) ? disks.reduce((n, x) => n + (x[k] || 0), 0) : null, sp = hw.space || {};
+  const recent = (h.disk_read_bps || []).slice(-5), slow = (s.state === 'reading' || s.state === 'generating') && recent.length === 5 && recent.every(v => v > 50e6);
+  return block('Disk', line(disks.map(x => x.name ?? 'disk').join(', ')),
+    bar('Disk space', sp.used, sp.total, share(sp.used, sp.total), sp.used / sp.total > .95)
+    + `<div class="extra">${percentBar('Disk busy', disks.length ? Math.max(...disks.map(x => x.busy_pct || 0)) : null)}</div>`
+    + fixed([['Read', mbs(sum('read_bps'))], ['Write', mbs(sum('write_bps'))], ['Free space', has(sp.used) ? gib(sp.total - sp.used) : null],
+      ['Pressure (tasks waiting for the disk)', pct(hw.io_pressure_pct)]])
+    + foot(slow ? 'Experts are being read from the disk: more RAM would help.' : 'If much is read while a request runs, experts come from the disk: more RAM would help.', slow));
+}
+
+function gpuBlock(g) {
+  const crit = g.temps_crit || {}, fan = [unit(g.fan_rpm, ' rpm'), pct(g.fan_pct)].filter(Boolean).join(', ');
+  const clock = (v, max) => has(v) ? (has(max) ? `${num(v)} of ${num(max)} MHz` : unit(v, ' MHz')) : null;
+  const link = (gts, width) => [has(gts) ? `${+gts.toFixed(1)} GT/s` : null, has(width) ? `x${width}` : null].filter(Boolean).join(' ');
+  const reasons = Array.isArray(g.throttle) ? g.throttle.filter(x => x != null) : null;
+  return block(`GPU ${g.card ?? ''}`, line(reasons ? `Throttling: ${reasons.join(', ') || 'none'}` : '', reasons?.length ? 'warntext' : 'mute'),
+    `<div class="meters">${[percentBar('GPU busy', g.busy_pct), percentBar('Memory busy', g.mem_busy_pct),
+      bar('VRAM', g.vram_used, g.vram_total, share(g.vram_used, g.vram_total)), bar('GTT (RAM)', g.gtt_used, g.gtt_total, share(g.gtt_used, g.gtt_total)),
+      g.power_cap_w > 0 ? bar('Power', g.power_w, g.power_cap_w, share(g.power_w, g.power_cap_w, ' W', 1)) : ''].map(m => m && `<div>${m}</div>`).join('')}</div>` + dl([
+      ['Power', g.power_cap_w > 0 ? null : unit(g.power_w, ' W', 1)],
+      ...Object.entries(g.temps || {}).map(([k, v]) => [`Temp. ${k}`,
+        has(v) ? celsius(v) + (has(crit[k]) ? ` (max ${num(crit[k])})` : '') : null, has(crit[k]) && v >= crit[k] - 10]),
+      ['Shader clock', clock(g.sclk_mhz, g.sclk_max_mhz)], ['Memory clock', clock(g.mclk_mhz, g.mclk_max_mhz)],
+      ['Fabric clock', clock(g.fclk_mhz)], ['SoC clock', clock(g.socclk_mhz)], ['Voltage', unit(g.voltage_mv, ' mV')],
+      ['Fan', fan], ['Fan maximum', unit(g.fan_max_rpm, ' rpm')], ['PCIe link', link(g.pcie_gts, g.pcie_width)], ['PCIe maximum', link(g.pcie_max_gts, g.pcie_max_width)],
+      ['Power profile', g.power_profile], ['VRAM vendor', g.vram_vendor],
+    ], ''), 'gpu');
+}
+
+function hardware(d, s, h) {
+  const hw = d.hw || {}, y = s.system || {};
+  const cards = list(d.gpus).map(gpuBlock).join('');
+  set('hardware', `<div class="hw">${cpuBlock(hw.cpu || {}, y)}${memoryBlock(hw.mem || {}, y, s)}${diskBlock(hw, s, h)}</div><div class="hw cards">${cards || none('No GPU sensors reported.')}</div>`);
+}
+
+function cache(s) {
+  const c = s.cache;
+  $('cachecard').hidden = !c;
+  if (!c) return;
+  const states = list(c.states), size = v => unit(has(v) ? v / 2 ** 30 : null, ' GiB', 2);
+  setHtml($('cache'), bar('RAM used by cached conversations', c.ram_used, c.ram_cap, share(c.ram_used, c.ram_cap))
+    + '<div class="scrollbox cached" tabindex="0" role="region" aria-label="Cached states"><table><thead><tr><th>Holds</th><th>Tokens</th><th>Size</th></tr></thead><tbody>'
+    + (states.map(x => `<tr><td>${x.system === true ? 'system prompt' : x.system === false ? 'conversation' : '–'}</td><td>${num(x.tokens) ?? '–'}</td><td>${size(x.bytes) ?? '–'}</td></tr>`).join('')
+      || '<tr><td colspan="3" class="mute">Nothing is cached.</td></tr>') + '</tbody></table></div>'
+    + fixed([['Evicted since the start', num(c.evicted)]])
+    + foot('An eviction means a cached state was dropped for lack of room, so that conversation must be read again.'));
+}
+
+function engine(s) {
+  const [hit, miss] = s.experts || [], [prop, acc] = s.drafts || [];
+  const hr = ratio(hit, hit + miss), ar = ratio(acc, prop);
+  set('engine', `<h3>Expert cache hit rate: ${hr == null ? '–' : pct(100 * hr)}</h3>
+    <p><small>Share of model experts already on the GPU; misses run on the CPU and are slower.</small></p>`
+    + fixed([['Hits', num(hit)], ['Misses', num(miss)]])
+    + `<h3 style="margin-top:10px">Draft acceptance: ${ar == null ? '–' : pct(100 * ar)}</h3>
+    <p><small>Share of speculatively guessed tokens that were correct; higher means faster replies.</small></p>`
+    + fixed([['Proposed', num(prop)], ['Accepted', num(acc)], ['Draft method', s.draft_kind]]));
+}
+
+function totals(s) {
+  const r = ratio(s.cached_tokens, s.prompt_tokens);
+  set('totals', fixed([['Requests', num(s.requests)], ['Prompt tokens', num(s.prompt_tokens)],
+    ['Reused from cache', num(s.cached_tokens) && num(s.cached_tokens) + (r == null ? '' : ` (${pct(100 * r)})`)],
+    ['Reply tokens', num(s.completion_tokens)]]));
+}
+
+function raw() {
+  const pre = $('raw').querySelector('pre'), text = data ? JSON.stringify(data, null, 2) : '';
+  if ($('raw').open && pre.textContent !== text) pre.textContent = text;
+}
+$('raw').addEventListener('toggle', raw);
+
+function render(d) {
+  const s = d.stats || {}, h = d.history || {};
+  header(d, s); now(d, s, h); context(d, s); charts(h); hardware(d, s, h); cache(s); engine(s); totals(s); requestList(); raw();
+}
+
+// Live prompts and replies. Everything from /api/live is untrusted: it only reaches textContent or esc().
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+const setText = (e, s) => { if (e.textContent !== s) e.textContent = s; };
+const list = v => Array.isArray(v) ? v.filter(x => x != null) : [];
+const keyOf = r => `${r.id}:${r.started}`;
+const plural = (n, word) => `${num(n)} ${word}${n === 1 ? '' : 's'}`;
+const str = v => v == null ? '' : typeof v === 'string' ? v : JSON.stringify(v);
+
+function longText(value, cls = 'txt') {
+  const s = str(value), box = el('div', cls, s.length > 1500 ? s.slice(0, 1500) + '…' : s), out = document.createDocumentFragment();
+  out.append(box);
+  if (s.length > 1500) {
+    const all = `show all (${num(s.length)} characters)`, short = box.textContent, b = el('button', null, all);
+    b.onclick = () => {
+      const open = b.textContent === all;
+      box.textContent = open ? s : short;
+      b.textContent = open ? 'show less' : all;
+    };
+    out.append(b);
+  }
+  return out;
+}
+
+// A token that is not whole UTF-8 arrives as its bytes.
+const tokenText = p => Array.isArray(p) ? `<bytes ${p.map(b => Number(b).toString(16).padStart(2, '0')).join(' ')}>` : str(p);
+
+function tokensButton(url, out) {
+  const b = el('button', null, 'tokens');
+  let busy = false, loaded = false;
+  b.onclick = async () => {
+    if (loaded) { out.hidden = !out.hidden; b.textContent = out.hidden ? 'tokens' : 'hide tokens'; return; }
+    if (busy) return;
+    busy = true;
+    out.textContent = 'Loading tokens…';
+    try {
+      const r = await fetch(url, { signal: AbortSignal.timeout(20000) });
+      const body = await r.json().catch(() => null);
+      if (!r.ok || !Array.isArray(body?.tokens)) throw new Error(str(body?.error?.message ?? body?.error) || `HTTP ${r.status}`);
+      const box = el('div', 'txt toks');
+      for (const t of list(body.tokens)) {
+        const span = el('span', null, tokenText(t.piece));
+        span.title = `token id ${t.id ?? '?'}`;
+        span.dataset.id = t.id ?? '?';
+        box.append(span);
+      }
+      out.replaceChildren(el('p', 'mute', plural(list(body.tokens).length, 'token') + (body.truncated ? ', of the first 200 KB of the text only' : '')), box);
+      loaded = true;
+      b.textContent = 'hide tokens';
+    } catch (e) {
+      out.textContent = `Tokens not available: ${e.message}`;
+    }
+    busy = false;
+  };
+  return b;
+}
+
+function message(m, n, id) {
+  const box = el('div', 'msg'), head = el('div', 'top'), tokens = el('div');
+  head.append(el('b', null, m.role ?? 'unknown role'));
+  if (m.tool_call_id) head.append(el('small', null, `result of call ${m.tool_call_id}`));
+  box.append(head);
+  if (m.text) {
+    head.append(tokensButton(`/api/tokens/${id}/${n}`, tokens));
+    box.append(longText(m.text), tokens);
+  }
+  for (const c of list(m.tool_calls)) box.append(el('div', 'kind', `Tool call: ${c.name ?? 'unnamed'}`), longText(c.arguments, 'txt call'));
+  return box;
+}
+
+// Renders its content only when first opened.
+function lazy(summary, fill) {
+  const d = el('details'), body = el('div');
+  d.append(el('summary', null, summary), body);
+  d.addEventListener('toggle', () => { if (d.open && !body.firstChild) body.append(...fill()); });
+  return d;
+}
+
+function incoming(d, id, openOlder) {
+  const all = Array.isArray(d.messages) ? d.messages : [], from = has(d.new_from) ? d.new_from : 0;
+  if (!all.length && !d.system) return [el('p', 'mute', d.n_messages > 0 ? 'The proxy no longer keeps the text of this prompt.' : 'No messages.')];
+  const older = [], fresh = [], systems = [];
+  all.forEach((m, n) => {
+    if (!m) return;
+    const system = m.role === 'system' || m.role === 'developer';
+    (system ? systems : n < from ? older : fresh).push([m, n]);
+  });
+  const out = [], tools = list(d.tools);
+  const what = [older.length && plural(older.length, 'earlier message'), (systems.length || d.system) && 'system prompt', tools.length && plural(tools.length, 'tool')].filter(Boolean);
+  if (what.length) {
+    const details = lazy('Not new: ' + what.join(', '), () => {
+      const parts = [];
+      if (d.system) parts.push(el('div', 'kind', 'System prompt'), longText(d.system));
+      parts.push(...systems.map(([m, n]) => message(m, n, id)));
+      if (tools.length) parts.push(lazy(plural(tools.length, 'tool'), () => tools.map(t => {
+        const box = el('div', 'msg');
+        box.append(el('b', null, t.name ?? 'unnamed'), longText(t.description));
+        return box;
+      })));
+      parts.push(...older.map(([m, n]) => message(m, n, id)));
+      return parts;
+    });
+    details.open = openOlder;
+    out.push(details);
+  }
+  out.push(...fresh.map(([m, n]) => message(m, n, id)));
+  if (!fresh.length) out.push(el('p', 'mute', 'No new messages.'));
+  return out;
+}
+
+const KINDS = { think: ['Thinking', 'Thinking'], text: ['Answer', 'Writing the answer'], tool: ['Tool call', 'Calling a tool'] };
+const interrupted = r => !!r.end && r.end !== 'ok';
+const END = {
+  client_left: 'INTERRUPTED: the client closed the connection',
+  server_dropped: 'INTERRUPTED: the server closed the connection before the reply was complete',
+  server_error: 'FAILED: the server reported an error',
+};
+const endText = r => Object.hasOwn(END, r.end) ? END[r.end] : `INTERRUPTED: ${str(r.end)}`;
+const howFar = r => r.n_pieces > 0 ? `after ${plural(r.n_pieces, 'reply piece')}`
+  : has(r.first_byte) ? 'before any reply, while reading the prompt' : 'before the server answered';
+
+function stateText(r, now, kind, a) {
+  if (r.end === 'ok' || (!r.end && r.state === 'done')) return r.finish === 'length' ? 'Done: hit the token limit or the context' : 'Done';
+  if (r.end) return endText(r);
+  // With two agents the server sends the response head also to a request that is still queued.
+  if (a ? a.state === 'queued' : r.state === 'waiting' || queued(r)) {
+    const waited = dur(now - (has(a?.arrived) ? a.arrived : r.started));
+    return (r.stream === false ? 'Waiting for the reply (not streamed: nothing arrives until it is complete)' : 'Waiting for its turn')
+      + (waited ? `, ${waited}` : '') + (r.keepalives > 0 ? '; keep-alives are being sent' : '');
+  }
+  if ((a?.state ?? r.state) === 'reading') return 'Reading the prompt';
+  return Object.hasOwn(KINDS, kind) ? KINDS[kind][1] : 'Generating';
+}
+
+// Seconds in the queue, from the log line of a finished request or the engine's entry of a running one.
+function waitOf(h, a, now) {
+  if (has(h?.queue_ms)) return Math.max(0, h.queue_ms / 1000);
+  // A null time must not count as 0.
+  const end = a?.state === 'queued' ? now : a?.started;
+  return has(end) && has(a.arrived) ? Math.max(0, end - a.arrived) : null;
+}
+
+const REUSE = {
+  continued: ['same conversation, still in the GPU', 'the conversation was still in the GPU, so the rest is new or changed text, for example a large file or tool result'],
+  parked: ['brought back from RAM', 'the conversation was brought back from RAM, so the rest is new or changed text, for example a large file or tool result'],
+  branch: ['an earlier point of this conversation', 'only an earlier point of this conversation was cached, so everything after it was read again'],
+  system: ['only the system prompt matched', 'only the system prompt matched, so the whole conversation was read again'],
+  none: ['nothing cached', 'nothing was cached, so the whole conversation was read again'],
+};
+
+// The finish of a request whose client left; older engines say `cut`.
+const clientLeft = finish => finish === 'client_gone' || finish === 'cut';
+
+// What is remarkable about a request; h is the log line, a the running entry. The figures are in the table above it.
+function story(r, h, a) {
+  const x = h ?? a, out = [], say = (t, cls = '') => out.push(`<p class="${cls}">${t}</p>`);
+  if (r.error) say(esc(str(r.error)), 'warntext');
+  if (!x || a?.state === 'queued') return out.join('');
+  if (clientLeft(h?.finish) && h.read_tokens === 0 && !h.cached_tokens) return say('The client left while the request was still queued.'), out.join('');
+  const cached = x.cached_tokens, read = x.read_tokens, rest = has(x.prompt_tokens) && has(cached) ? x.prompt_tokens - cached : null;
+  const reuse = Object.hasOwn(REUSE, x.reuse) ? REUSE[x.reuse] : null, big = h ? read : rest;
+  if (big > 8192 && r.new_from > 0) {
+    say(`<b>Expensive turn: ${num(big)} tokens ${h ? 'had' : 'have'} to be read</b> although this is a later turn of the same conversation. `
+      + `${reuse ? `Reason: ${reuse[1]}.` : h ? 'The server did not report why.' : 'The reason is known when the request ends.'}`, 'warntext');
+  }
+  if (clientLeft(h?.finish) && read < rest) say(`Stopped after reading ${num(read)} of ${plural(rest, 'token')}.`);
+  if (reuse) say(`From the cache: ${reuse[0]}.`);
+  // Without a reply there are no drafts; only an engine that ran several requests at once leaves out the experts too.
+  if (h?.experts === null && h.drafts === null && has(read)) say('No expert hit rate or draft acceptance for this request alone: another request ran at the same time.');
+  return out.join('');
+}
+
+// One request: used by the agent panels and by the request opened from the list.
+function view(first, openOlder = false) {
+  const id = Number(first?.id), key = first && keyOf(first), root = el('div');
+  const state = el('p', 'big'), sub = el('p', 'line mute'), facts = el('div'), told = el('div', 'told'), meters = el('div', 'meters'),
+    coming = el('div', 'scrollbox coming'), note = el('span', 'mute'), out = el('div', 'out');
+  const heading = (text, right) => { const e = el('div', 'lab'); e.append(el('h3', null, text), right); return e; };
+  let line;
+  out.tabIndex = coming.tabIndex = 0;
+  out.setAttribute('role', 'region');
+  out.setAttribute('aria-label', 'Reply');
+  coming.setAttribute('role', 'region');
+  coming.setAttribute('aria-label', 'Prompt');
+  root.append(state, sub, facts, meters, told, heading('Coming in', el('span')), coming, heading('Going out', note), out);
+  coming.append(el('p', 'mute', key ? 'Loading the prompt…' : ''));
+  let got = 0, kind, body, loaded = 0, loading = false, gone = false, failed = '', retryAt = 0, rendered = false;
+  let samples = [], follow = true;
+  // Not measured at append time: a resize alone must not end the following.
+  out.onscroll = () => { follow = out.scrollHeight - out.scrollTop - out.clientHeight < 20; };
+
+  function append(pieces, total) {
+    pieces = Array.isArray(pieces) ? pieces : [];
+    if (!has(total)) total = pieces.length;
+    let skip = got - (total - pieces.length);
+    // A gap: only the full request can fill it, unless that is gone.
+    if (skip < 0) { if (!gone) return; skip = 0; }
+    if (skip >= pieces.length) return;
+    for (let i = skip; i < pieces.length; i++) {
+      const [k, piece] = pieces[i] || [];
+      if (!body || k !== kind) {
+        kind = k;
+        const seg = el('div', 'seg ' + (Object.hasOwn(KINDS, k) ? k : ''));
+        body = el('div', 'txt');
+        seg.append(el('div', 'kind', Object.hasOwn(KINDS, k) ? KINDS[k][0] : 'Reply'), body);
+        out.append(seg);
+      }
+      body.append(el('span', null, str(piece)));
+    }
+    got = total;
+    if (follow) out.scrollTop = out.scrollHeight;
+  }
+
+  async function load() {
+    loading = true;
+    try {
+      const r = await fetch(`/api/live/${id}`, { signal: AbortSignal.timeout(8000) });
+      const d = r.status === 404 ? null : r.ok ? await r.json() : undefined;
+      if (d === undefined) throw new Error(`HTTP ${r.status}`);
+      // After a proxy restart the same id is another request.
+      if (!d || keyOf(d) !== key) lost();
+      else {
+        if (!rendered) coming.replaceChildren(...incoming(d, id, openOlder));
+        rendered = true;
+        append(d.pieces, d.n_pieces);
+        if (got) setText(note, '');
+        loaded = d.end ? 2 : 1;
+        failed = '';
+      }
+    } catch (e) {
+      failed = `The full request could not be loaded (${e.message}), trying again.`;
+      retryAt = Date.now() + 2000;
+    }
+    loading = false;
+  }
+
+  function lost() {
+    if (gone) return;
+    gone = true;
+    if (!rendered) coming.replaceChildren(el('p', 'mute', 'Not available.'));
+  }
+
+  function update(r, now, slot, size, a, found) {
+    line = found ?? line;
+    const h = r.end ? line : undefined;
+    append(r.pieces, r.n_pieces);
+    const gap = Array.isArray(r.pieces) && got < r.n_pieces - r.pieces.length;
+    if (!gone && !loading && Date.now() >= retryAt && (!loaded || (r.end && loaded < 2) || gap)) load();
+
+    const text = stateText(r, now, r.pieces?.at(-1)?.[0] ?? kind, a), bad = interrupted(r);
+    setText(state, text);
+    state.title = text;
+    state.classList.toggle('alarm', bad);
+    if (bad) state.setAttribute('role', 'alert');
+    setHtml(told, story(r, h, a));
+
+    const u = r.usage || {};
+    if (r.end || r.n_pieces === 0) samples = [];
+    else if (has(r.n_pieces) && has(now)) {
+      samples.push([now, r.n_pieces]);
+      while (samples.length > 2 && samples[1][0] <= now - 3) samples.shift();
+    }
+    let speed = null;
+    if (a) speed = null;
+    else if (!r.end && samples.length > 1) {
+      const [t, n] = samples[0];
+      speed = now > t ? unit((r.n_pieces - n) / (now - t), ' pieces/s', 1) : null;
+    } else if (r.end && r.stream !== false && u.completion > 1 && has(r.first_token) && r.ended > r.first_token) speed = unit((u.completion - 1) / (r.ended - r.first_token), ' tok/s', 1);
+
+    const prompt = u.prompt ?? a?.prompt_tokens ?? h?.prompt_tokens, cached = u.cached ?? a?.cached_tokens ?? h?.cached_tokens;
+    // The engine's entry is up to two seconds older than the pieces.
+    const reply = u.completion ?? (a ? Math.max(a.reply_tokens || 0, r.n_pieces || 0) : h?.completion_tokens), at = a?.slot ?? h?.slot, rate = (n, ms, d = 1) => n > 0 && ms > 0 ? unit(n / (ms / 1000), ' tok/s', d) : null;
+    const hits = Array.isArray(h?.experts) ? ratio(h.experts[0], h.experts[0] + h.experts[1]) : null, drafts = Array.isArray(h?.drafts) ? ratio(h.drafts[1], h.drafts[0]) : null;
+    setText(sub, (bad ? [`${has(r.ended) ? `At ${time(r.ended)}, ` : ''}${howFar(r)}`, r.status >= 400 && `HTTP status ${r.status}`] : [])
+      .concat(str(r.model), str(r.path), r.stream === false && 'not streamed', has(r.n_messages) && plural(r.n_messages, 'message'), has(at) && `slot ${num(at)}`).filter(Boolean).join(' · '));
+    sub.title = sub.textContent;
+    setHtml(facts, fixed([['Started', time(r.started)], ['Duration', dur((r.end ? r.ended : now) - r.started)], ['Waited', dur(waitOf(h, a, now))],
+      ['Prompt tokens', num(prompt)], ['From the cache', num(cached)], ['Really read', num((h ?? a)?.read_tokens)],
+      ['Reply tokens', num(reply)], ['Reading speed', a ? (a.prefill_tok_s > 0 ? unit(a.prefill_tok_s, ' tok/s') : null) : rate(h?.read_tokens ?? h?.prompt_tokens - h?.cached_tokens, h?.prefill_ms, 0)],
+      ['Writing speed', a?.decode_tok_s > 0 && a.reply_tokens > 9 ? unit(a.decode_tok_s, ' tok/s', 1) : rate(h?.completion_tokens - 1, h?.decode_ms) ?? speed],
+      ['Reply pieces', num(r.n_pieces)], ['Expert hit rate', hits == null ? null : pct(100 * hits)], ['Draft acceptance', drafts == null ? null : pct(100 * drafts)]], 'facts'));
+
+    const used = r.end ? (has(prompt) && has(reply) ? prompt + reply : null)
+      : a ? (has(a.prompt_tokens) ? a.prompt_tokens + reply : null)
+      : slot && has(slot.n_prompt_tokens) ? slot.n_prompt_tokens + (r.n_pieces || 0) : null;
+    const full = used / size > .9;
+    const done = h ? h.cached_tokens + h.read_tokens : r.end ? null : a ? (has(a.cached_tokens) ? a.cached_tokens + a.read_tokens : null) : slot?.n_prompt_tokens_processed;
+    const total = h?.prompt_tokens ?? a?.prompt_tokens ?? slot?.n_prompt_tokens;
+    setHtml(meters, '<div>' + bar('Context used', used, size, `${full ? 'nearly full: ' : ''}${num(used)} of ${num(size)} tokens (${pct(100 * used / size)})`, full) + '</div><div>'
+      + bar('Prompt read', done, total, `${num(done)} of ${num(total)} tokens (${pct(100 * done / total)})`, false, 'progressbar') + '</div>');
+
+    setText(note, gone ? 'This request is no longer kept by the proxy' + (rendered ? '.' : ', so its text cannot be shown.')
+      : failed || (got || r.n_pieces > 0 ? (got ? '' : 'Loading the reply…')
+        : r.end ? (r.stream === false && r.end === 'ok' ? 'The reply was not streamed, so it was not captured piece by piece.' : 'No reply.') : 'Nothing yet.'));
+  }
+
+  // A panel without a request has the same parts.
+  function idle() {
+    setText(state, 'No request yet');
+    setText(sub, '\u00a0');
+    setHtml(facts, fixed(['Started', 'Duration', 'Waited', 'Prompt tokens', 'From the cache', 'Really read', 'Reply tokens', 'Reading speed', 'Writing speed', 'Reply pieces', 'Expert hit rate', 'Draft acceptance'].map(k => [k]), 'facts'));
+    setHtml(meters, `<div>${bar('Context used')}</div><div>${bar('Prompt read')}</div>`);
+  }
+
+  return { root, key, update, idle, lost, olderOpen: () => coming.querySelector('details')?.open ?? openOlder };
+}
+
+// Without a lane and without a reply piece: waiting for its turn. The server may serve it before an earlier one.
+const queued = r => !r.end && r.lane == null && !(r.n_pieces > 0);
+
+// Slots do not say which request they serve: match by count and size, or not at all.
+function matchSlots(requests, slots) {
+  const running = requests.filter(r => !r.end && !queued(r) && (r.state !== 'waiting' || r.stream === false)).sort((a, b) => a.started - b.started);
+  const busy = slots.filter(x => x.is_processing), match = new Map();
+  if (running.length && busy.length === 1 && (running.length === 1 || slots.length === 1)) match.set(keyOf(running[0]), busy[0]);
+  else if (running.length === 2 && busy.length === 2) {
+    // Equal sizes: either way gives the same count, but whose prefill progress it is stays unknown.
+    const same = busy[0].n_prompt_tokens === busy[1].n_prompt_tokens;
+    if (!same && running[0].body_bytes === running[1].body_bytes) return match;
+    running.sort((a, b) => a.body_bytes - b.body_bytes);
+    busy.sort((a, b) => a.n_prompt_tokens - b.n_prompt_tokens);
+    running.forEach((r, i) => match.set(keyOf(r), same ? { n_prompt_tokens: busy[i].n_prompt_tokens } : busy[i]));
+  }
+  return match;
+}
+
+const panels = [], rows = new Map();
+let opened = null;
+
+function selecting(node) {
+  const s = getSelection();
+  return !s.isCollapsed && node.contains(s.anchorNode);
+}
+
+function renderLive(d) {
+  lanes = d.lanes === 2 ? 2 : 1;
+  const requests = list(d.requests), slots = list(data?.slots?.slots);
+  const match = matchSlots(exact() ? requests.filter(r => !r.tag) : requests, slots);
+  const show = (v, r) => {
+    const a = activeOf(r), size = (slots.find(x => x.id === a?.slot) ?? slots[0])?.n_ctx;
+    v.update(r, d.now, match.get(v.key), size, a, r.tag ? logLines().findLast(h => h.tag === r.tag) : undefined);
+  };
+
+  if (panels.length !== lanes) {
+    $('panels').style.setProperty('--lanes', lanes);
+    $('panels').classList.toggle('two', lanes === 2);
+    $('panels').replaceChildren();
+    panels.length = 0;
+    for (let i = 0; i < lanes; i++) {
+      const section = el('section'), head = el('h2', null, lanes === 2 ? `Agent ${i + 1}` : 'Agent'), content = el('div'), later = el('small', 'warntext');
+      head.append(' ', later);
+      section.append(head, content);
+      $('panels').append(section);
+      panels.push({ section, content, later, view: null });
+    }
+  }
+
+  panels.forEach((p, i) => {
+    const mine = requests.filter(r => r.lane === i);
+    let r = mine.findLast(x => !x.end) ?? mine.at(-1);
+    let waiting = false;
+    // Do not pull the text away from under a selection.
+    if (r && p.view?.key && p.view.key !== keyOf(r) && selecting(p.content)) {
+      waiting = true;
+      r = requests.find(x => keyOf(x) === p.view.key);
+    }
+    setText(p.later, waiting ? 'A newer request is shown when you clear your text selection.' : '');
+    if (!r) {
+      if (waiting) p.view.lost();
+      else if (!p.view || p.view.key) {
+        p.view = view();
+        p.view.idle();
+        p.content.replaceChildren(p.view.root);
+      }
+      p.section.classList.remove('cutoff');
+      return;
+    }
+    if (p.view?.key !== keyOf(r)) {
+      p.view = view(r, p.view?.olderOpen());
+      p.content.replaceChildren(p.view.root);
+    }
+    p.section.classList.toggle('cutoff', interrupted(r));
+    show(p.view, r);
+  });
+
+  liveNow = d.now;
+  liveRequests = requests;
+  requestList();
+
+  if (opened) {
+    const r = requests.find(x => keyOf(x) === opened.key);
+    if (r) opened.last = r;
+    else opened.lost();
+    show(opened, opened.last);
+  }
+}
+
+// The server's record of a request the proxy saw: it starts within the request's time and has the same token counts.
+function pair(live, history) {
+  const free = new Set(history), match = new Map();
+  for (const r of live) {
+    if (!r.end || r.end === 'server_dropped') continue;
+    const u = r.usage, finish = r.end === 'server_error' ? 'error' : r.finish;
+    const found = [...free].filter(h => h.at >= Math.floor(r.started) && h.at <= r.ended
+      && (has(u?.completion) ? h.prompt_tokens === u.prompt && h.completion_tokens === u.completion
+        : r.end === 'client_left' ? clientLeft(h.finish) : h.finish === finish));
+    const off = h => Math.abs(h.completion_tokens - r.n_pieces);
+    if (!has(u?.completion)) found.sort((a, b) => off(a) - off(b));
+    if (found.length) { match.set(r, found[0]); free.delete(found[0]); }
+  }
+  return [match, [...free]];
+}
+
+let liveRequests = [], liveNow = 0;
+function requestList() {
+  const lines = logLines(), byTag = new Map(lines.filter(h => h.tag).map(h => [h.tag, h])), match = new Map();
+  for (const r of liveRequests) if (byTag.has(r.tag)) match.set(r, byTag.get(r.tag));
+  // By time and token counts only where there is no tag to go by.
+  const [guessed] = pair(liveRequests.filter(r => !match.has(r) && !(r.tag && exact())), lines.filter(h => !h.tag));
+  for (const [r, h] of guessed) match.set(r, h);
+  const taken = new Set(match.values()), rest = lines.filter(h => !taken.has(h));
+  const all = [...liveRequests.map(r => ({ r, h: match.get(r) ?? {}, key: keyOf(r), at: r.started })),
+    ...rest.map(h => ({ r: { end: clientLeft(h.finish) ? 'client_left' : h.finish === 'error' ? 'server_error' : 'ok', finish: h.finish }, h, at: h.at,
+      key: `server:${h.at}:${h.id}:${h.prompt_tokens}:${h.completion_tokens}:${h.prefill_ms}` }))].sort((a, b) => b.at - a.at);
+  const secs = ms => has(ms) ? dur(ms / 1000) : null;
+  const speed = (n, ms, d = 1) => n > 0 && ms > 0 ? num(n / (ms / 1000), d) : null;
+  const wanted = new Set(all.map(x => x.key)), focus = document.activeElement;
+  for (const [key, row] of rows) if (!wanted.has(key)) { row.tr.remove(); rows.delete(key); }
+  let at = $('rows').firstChild;
+  for (const { r, h, key, at: when } of all) {
+    let row = rows.get(key);
+    if (!row) {
+      const tr = el('tr'), cells = Array.from({ length: 12 }, () => el('td')), button = has(r.id) ? el('button') : null;
+      if (button) { button.onclick = () => toggle(r); cells[0].append(button); }
+      cells[2].className = 'agent';
+      cells[3].className = 'waited';
+      tr.append(...cells);
+      rows.set(key, row = { tr, cells, button });
+    }
+    const a = activeOf(r), wait = waitOf(h, a, liveNow);
+    const u = r.usage || {}, prompt = u.prompt ?? h.prompt_tokens ?? a?.prompt_tokens, cached = u.cached ?? h.cached_tokens ?? a?.cached_tokens,
+      reply = u.completion ?? h.completion_tokens ?? a?.reply_tokens;
+    let state = stateText(r, liveNow, r.pieces?.at(-1)?.[0], a);
+    if (state === 'Done' && r.finish) state += ` (${r.finish})`;
+    // One line per row; the full text is in the opened request.
+    const more = interrupted(r) && row.button ? `${state} ${has(r.ended) ? `at ${time(r.ended)}, ` : ''}${howFar(r)}` : state;
+    state = { client_left: 'INTERRUPTED by the client', server_dropped: 'INTERRUPTED by the server', server_error: 'FAILED on the server' }[r.end] ?? state.replace(/^Waiting for its turn.*/, 'Waiting for its turn').replace(/^Done: .*/, 'Done: token limit reached');
+    if (row.cells[1].title !== more) row.cells[1].title = more;
+    setText(row.button ?? row.cells[0], time(when) ?? '–');
+    row.button?.setAttribute('aria-expanded', opened?.key === key);
+    [state, has(r.lane) ? `Agent ${r.lane + 1}` : r.id && queued(r) ? 'waiting' : null, dur(wait), num(r.n_messages), num(prompt), num(cached), num(reply),
+      secs(h.prefill_ms), speed(h.read_tokens ?? h.prompt_tokens - h.cached_tokens, h.prefill_ms, 0), secs(h.decode_ms), speed(h.completion_tokens - 1, h.decode_ms)]
+      .forEach((v, i) => setText(row.cells[i + 1], v ?? '–'));
+    row.tr.className = interrupted(r) ? 'bad' : r.finish === 'length' ? 'length' : '';
+    if (row.tr === at) at = at.nextSibling;
+    else $('rows').insertBefore(row.tr, at);
+  }
+  // Moving a row takes the focus from its button.
+  if (focus !== document.activeElement && $('rows').contains(focus)) focus.focus({ preventScroll: true });
+  $('requests').classList.toggle('two', lanes === 2);
+  $('oldlog').hidden = exact();
+  const cut = all.filter(x => x.r.end === 'client_left').length, failed = all.filter(x => interrupted(x.r)).length - cut;
+  set('failures', !all.length ? none('No requests yet.') : cut || failed
+    ? `<p class="warntext">Of the ${num(all.length)} listed requests, ${num(cut)} ${cut === 1 ? 'was' : 'were'} cut by the client and ${num(failed)} failed.</p>` : none(`${num(all.length)} requests, none cut or failed.`));
+}
+
+function toggle(r) {
+  const same = opened?.key === keyOf(r);
+  opened = null;
+  $('opened').replaceChildren();
+  if (!same) {
+    opened = view(r);
+    opened.last = r;
+    $('opened').append(el('h2', null, `Request from ${time(r.started) ?? '–'}`), opened.root);
+  }
+  for (const [key, row] of rows) row.button?.setAttribute('aria-expanded', opened?.key === key);
+  pollLive();
+}
+
+let liveTimer, liveBusy = false, liveDelay = 2000;
+async function pollLive() {
+  if (liveBusy) return;
+  liveBusy = true;
+  clearTimeout(liveTimer);
+  liveDelay = 2000;
+  try {
+    const r = await fetch('/api/live', { cache: 'no-store', signal: AbortSignal.timeout(5000) });
+    const d = await r.json().catch(() => null);
+    if (!r.ok || !d) throw new Error(str(d?.error) || `HTTP ${r.status}`);
+    renderLive(d);
+    if (list(d.requests).some(x => !x.end)) liveDelay = 500;
+    setHtml($('livenote'), '');
+  } catch (e) {
+    setHtml($('livenote'), `<div class="note warn">Live prompts and replies are not available: ${esc(e.message)}.${panels.length ? ' What is shown below is stale.' : ''}</div>`);
+  }
+  liveBusy = false;
+  liveTimer = setTimeout(pollLive, document.hidden ? 10000 : liveDelay);
+}
+for (const name of ['showtok', 'showids']) $(name).onchange = e => $('live').classList.toggle(name, e.target.checked);
+
+let timer, running = false, lastOk = null;
+async function poll() {
+  if (running) return;
+  running = true;
+  clearTimeout(timer);
+  let answered = false;
+  try {
+    const r = await fetch('/api/data', { cache: 'no-store', signal: AbortSignal.timeout(8000) });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    data = await r.json();
+    answered = true;
+    render(data);
+    lastOk = Date.now() / 1000;
+    set('link', '');
+    document.body.classList.remove('stale');
+  } catch (e) {
+    if (answered) console.error(e);
+    set('link', `<div class="note bad"><b>${answered ? 'The page could not show the data.' : 'The monitor is not answering.'}</b> ${lastOk ? `The values shown are stale, last updated ${esc(time(lastOk))}.` : 'No data yet.'}</div>`);
+    document.body.classList.add('stale');
+    $('state').textContent = answered ? 'display error (stale)' : 'monitor not answering (stale)';
+    $('state').className = 'state bad';
+  } finally {
+    running = false;
+    timer = setTimeout(poll, document.hidden ? 10000 : 1000);
+  }
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) { poll(); pollLive(); pollPast(); return; }
+  clearTimeout(timer); clearTimeout(liveTimer);
+  if (!running) timer = setTimeout(poll, 10000);
+  if (!liveBusy) liveTimer = setTimeout(pollLive, 10000);
+});
+poll();
+pollLive();
+pollPast();
+</script>
+</body>
+</html>

@@ -1,0 +1,543 @@
+From e425ac110445d3a2089764629ef3524f6ba75002 Mon Sep 17 00:00:00 2001
+From: coding-agent-kit <kit@localhost>
+Date: Mon, 28 Dec 2026 23:53:01 +0100
+Subject: [PATCH 2/4] serve: per-request statistics (active requests, tags,
+ queue time, reuse, experts, drafts)
+
+What: GET /api/stats has `active`, every chat request queued or running, with
+its state, slot, tokens and rates. `recent` and --usage-log lines get id, tag
+(from X-Request-Tag, [A-Za-z0-9_-]{1,64}), slot, queue_ms, read_tokens, reuse
+(continued, parked, branch, system, none; "continued" also when the history
+before a kept reply was taken back from the stash), experts [hits, misses] and drafts
+[proposed, accepted]. A prompt that was not read to its end logs the cached
+tokens it took. Everything else keeps its meaning.
+
+Why: the server-wide counters cannot say what one request did, or what waits
+behind it.
+
+How: src/active.rs. The list is a field of serve::Stats, so the connection
+threads answer it while the model thread works, and the per-token update uses
+the lock that counts live_tokens. The accept loop lists a request once it is
+read; a guard inside serve::Request takes it off on every way out. The model
+takes a request at the start of `handle`, under --parallel when `serve_slots`
+gives it a slot.
+
+Touched: active (new); serve::Request and its reader (tag, tracked), Stats
+(active, kept by `unload`, brought up to date by `refresh_live`), Last
+(request); GpuModel::cache_begin (says which state it used); main.rs: the
+accept loop, Job::Chat/Image and Client (request number), serve_slots at
+admission and after the prefill, `handle`.
+
+Not covered: experts and drafts are null under --parallel; experts are the
+engine's counters, which count decode steps and short prompts but not the
+chunked prefill; with prompts read together in one batch, reuse is null and
+read_tokens comes only at the end. A model outside the main engine shows
+"reading" until its reply is done, and writes no line for a failed request. A
+queued request whose client left stays listed until the model thread gets to
+it (--parallel: until the prompt being read is done); its usage line is
+written then.
+
+If it no longer applies, check: that every chat request still passes the
+accept loop's tx.send; that `handle` still counts live_tokens per token and
+builds serve::Last in two places; the branches of cache_begin.
+---
+ src/active.rs            | 198 +++++++++++++++++++++++++++++++++++++++
+ src/gpu_model/prefill.rs |   4 +
+ src/lib.rs               |   1 +
+ src/main.rs              |  45 ++++++---
+ src/serve.rs             |  18 +++-
+ 5 files changed, 251 insertions(+), 15 deletions(-)
+ create mode 100644 src/active.rs
+
+diff --git a/src/active.rs b/src/active.rs
+new file mode 100644
+index 0000000..40957d5
+--- /dev/null
++++ b/src/active.rs
+@@ -0,0 +1,198 @@
++//! The chat requests queued or running (`active` in `GET /api/stats`), and what each one adds to its `recent` entry and
++//! usage-log line. The list lives in `serve::Stats`, so the connection threads answer it while the model thread works.
++
++use crate::serve::{Request, Stats};
++use std::sync::{Arc, Mutex};
++use std::time::{Instant, SystemTime, UNIX_EPOCH};
++
++/// Where the running prompt's cached tokens came from (`cache_begin`): one prompt at a time, like `term::reused`.
++static REUSE: Mutex<Option<&'static str>> = Mutex::new(None);
++
++pub fn reuse_from(source: &'static str) { *REUSE.lock().unwrap() = Some(source); }
++
++/// The `X-Request-Tag` header: 1 to 64 of `[A-Za-z0-9_-]`, anything else is ignored.
++pub fn tag(v: &str) -> Option<String> {
++    ((1..=64).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))).then(|| v.into())
++}
++
++#[derive(Clone, serde::Serialize)]
++struct Entry {
++    id: usize,
++    tag: Option<String>,
++    state: &'static str,
++    slot: Option<usize>,
++    stream: bool,
++    arrived: f64,
++    started: Option<f64>,
++    prompt_tokens: Option<usize>,
++    cached_tokens: Option<usize>,
++    read_tokens: usize,
++    reply_tokens: usize,
++    prefill_tok_s: Option<f64>,
++    decode_tok_s: Option<f64>,
++    #[serde(skip)]
++    arrived_at: Instant,
++    #[serde(skip)]
++    started_at: Option<Instant>,
++    #[serde(skip)]
++    replying_at: Option<Instant>,
++    #[serde(skip)]
++    reuse: Option<&'static str>,
++}
++
++/// What a finished request adds to its `recent` entry and usage-log line.
++#[derive(Clone, Default, serde::Serialize)]
++pub struct Done {
++    pub id: usize,
++    pub tag: Option<String>,
++    pub slot: Option<usize>,
++    pub queue_ms: f64,
++    pub read_tokens: usize,
++    pub reuse: Option<&'static str>,
++    pub experts: Option<(usize, usize)>,
++    pub drafts: Option<(usize, usize)>,
++}
++
++fn unix_now() -> f64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()) }
++
++fn rate(n: usize, secs: f64) -> Option<f64> { (secs > 0.0).then(|| n as f64 / secs) }
++
++/// By arrival.
++#[derive(Clone, Default, serde::Serialize)]
++#[serde(transparent)]
++pub struct Active(Vec<Entry>);
++
++impl Active {
++    fn get(&mut self, id: usize) -> Option<&mut Entry> { self.0.iter_mut().find(|e| e.id == id) }
++
++    pub fn add(&mut self, id: usize, tag: Option<String>, stream: bool) {
++        self.0.push(Entry { id, tag, state: "queued", slot: None, stream, arrived: unix_now(), started: None,
++            prompt_tokens: None, cached_tokens: None, read_tokens: 0, reply_tokens: 0, prefill_tok_s: None,
++            decode_tok_s: None, arrived_at: Instant::now(), started_at: None, replying_at: None, reuse: None });
++    }
++
++    pub fn remove(&mut self, id: usize) { self.0.retain(|e| e.id != id); }
++
++    /// The model takes the request (under `--parallel`: it gets a slot). Forgets the previous prompt's cache counts.
++    pub fn start(&mut self, id: usize, slot: Option<usize>) {
++        crate::term::reuse_reset();
++        *REUSE.lock().unwrap() = None;
++        let Some(e) = self.get(id) else { return };
++        (e.state, e.slot, e.started, e.started_at) = ("reading", slot, Some(unix_now()), Some(Instant::now()));
++    }
++
++    pub fn prompt(&mut self, id: usize, tokens: usize) {
++        if let Some(e) = self.get(id) { e.prompt_tokens = Some(tokens); }
++    }
++
++    /// Copy the engine's progress to the request whose prompt it is reading. Only while no other prompt was started.
++    pub fn sync(&mut self, id: usize) {
++        let Some(e) = self.get(id).filter(|e| e.state == "reading") else { return };
++        if let Some((cached, read)) = crate::term::reuse_progress() {
++            (e.cached_tokens, e.read_tokens, e.reuse) = (Some(cached), read, *REUSE.lock().unwrap());
++        }
++    }
++
++    /// The prompt is read, `secs` after the start; the reply begins.
++    pub fn replying(&mut self, id: usize, cached: usize, secs: f64) {
++        let Some(e) = self.get(id) else { return };
++        let read = e.prompt_tokens.unwrap_or(0).saturating_sub(cached);
++        (e.state, e.cached_tokens, e.read_tokens, e.prefill_tok_s, e.replying_at) = ("generating", Some(cached), read, rate(read, secs), Some(Instant::now()));
++    }
++
++    pub fn token(&mut self, id: usize) {
++        if let Some(e) = self.get(id) { e.reply_tokens += 1; }
++    }
++
++    /// Bring the live numbers up to date, for a reader.
++    pub fn refresh(&mut self) {
++        // The engine's counters are one for all: with several prompts being read they belong to none in particular.
++        let mut reading = self.0.iter().filter(|e| e.state == "reading").map(|e| e.id);
++        if let (Some(id), None) = (reading.next(), reading.next()) { self.sync(id); }
++        for e in &mut self.0 {
++            match (e.state, e.started_at, e.replying_at) {
++                ("reading", Some(t), _) => e.prefill_tok_s = rate(e.read_tokens, t.elapsed().as_secs_f64()),
++                ("generating", _, Some(t)) => e.decode_tok_s = rate(e.reply_tokens, t.elapsed().as_secs_f64()),
++                _ => {}
++            }
++        }
++    }
++
++    /// Take the request off the list: what it adds to its usage line, and the cached tokens known of it.
++    pub fn finish(&mut self, id: usize) -> (Done, usize) {
++        let Some(at) = self.0.iter().position(|e| e.id == id) else { return (Done { id, ..Default::default() }, 0) };
++        let e = self.0.remove(at);
++        let waited = e.started_at.unwrap_or_else(Instant::now) - e.arrived_at;
++        (Done { id, tag: e.tag, slot: e.slot, queue_ms: waited.as_secs_f64() * 1e3, read_tokens: e.read_tokens, reuse: e.reuse, ..Default::default() },
++            e.cached_tokens.unwrap_or(0))
++    }
++}
++
++/// A chat request's place in the list, held by the request: dropping it, on any way out, takes the request off.
++pub struct Guard(Arc<Mutex<Stats>>, usize);
++
++impl Guard {
++    /// Lists request `id` if `r` is a chat request.
++    pub fn chat(r: &Request, id: usize, stats: &Arc<Mutex<Stats>>) -> Option<Guard> {
++        let route = r.path.split('?').next().unwrap_or_default();
++        if r.method != "POST" || !r.json || !matches!(route, "/v1/chat/completions" | "/v1/messages") { return None; }
++        #[derive(serde::Deserialize)]
++        struct Body { stream: Option<bool> }
++        let stream = serde_json::from_slice::<Body>(&r.body).ok().and_then(|b| b.stream).unwrap_or(false);
++        stats.lock().unwrap().active.add(id, r.tag.clone(), stream);
++        Some(Guard(stats.clone(), id))
++    }
++}
++
++impl Drop for Guard {
++    fn drop(&mut self) { self.0.lock().unwrap_or_else(|e| e.into_inner()).active.remove(self.1); }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn tags() {
++        assert_eq!(tag("a1b2c3d4-17_x").as_deref(), Some("a1b2c3d4-17_x"));
++        assert!(tag(&"a".repeat(64)).is_some());
++        for bad in ["", "a b", "a/b", "\u{e9}", &"a".repeat(65)] { assert!(tag(bad).is_none(), "{bad}"); }
++    }
++
++    #[test]
++    fn a_request_from_queue_to_done() {
++        let mut a = Active::default();
++        a.add(3, Some("t".into()), true);
++        a.add(4, None, false);
++        let v = serde_json::to_value(&a).unwrap();
++        assert_eq!((&v[0]["id"], &v[0]["state"], &v[0]["slot"], &v[0]["started"]), (&3.into(), &"queued".into(), &().into(), &().into()));
++        assert_eq!(v[0].as_object().unwrap().len(), 13);
++        a.start(3, Some(0));
++        a.prompt(3, 100);
++        a.replying(3, 40, 2.0);
++        a.token(3);
++        let v = serde_json::to_value(&a).unwrap();
++        assert_eq!((&v[0]["state"], &v[0]["read_tokens"], &v[0]["prefill_tok_s"], &v[0]["reply_tokens"]), (&"generating".into(), &60.into(), &30.0.into(), &1.into()));
++        let (done, cached) = a.finish(3);
++        assert_eq!((done.tag.as_deref(), done.slot, done.read_tokens, cached), (Some("t"), Some(0), 60, 40));
++        // Never started: it waited until now, and read nothing.
++        let (done, cached) = a.finish(4);
++        assert!(done.queue_ms >= 0.0);
++        assert_eq!((done.read_tokens, done.slot, cached), (0, None, 0));
++        assert_eq!(serde_json::to_value(&a).unwrap(), serde_json::json!([]));
++    }
++
++    #[test]
++    fn the_guard_takes_a_chat_off() {
++        let stats = Arc::new(Mutex::new(Stats::default()));
++        let request = |head: &str| crate::serve::read_request(&mut format!("{head}\r\nContent-Type: application/json\r\nX-Request-Tag: ab\r\nContent-Length: 15\r\n\r\n{{\"stream\":true}}").as_bytes()).unwrap();
++        assert!(Guard::chat(&request("POST /v1/messages/count_tokens HTTP/1.1"), 1, &stats).is_none());
++        let guard = Guard::chat(&request("POST /v1/messages?beta=true HTTP/1.1"), 2, &stats).unwrap();
++        // A model switch keeps the waiting requests listed.
++        stats.lock().unwrap().unload(None);
++        let v = serde_json::to_value(&stats.lock().unwrap().active).unwrap();
++        assert_eq!((&v[0]["id"], &v[0]["tag"], &v[0]["stream"]), (&2.into(), &"ab".into(), &true.into()));
++        drop(guard);
++        assert_eq!(serde_json::to_value(&stats.lock().unwrap().active).unwrap(), serde_json::json!([]));
++    }
++}
+diff --git a/src/gpu_model/prefill.rs b/src/gpu_model/prefill.rs
+index e86fa63..6a8d416 100644
+--- a/src/gpu_model/prefill.rs
++++ b/src/gpu_model/prefill.rs
+@@ -722,6 +722,8 @@ impl GpuModel<'_> {
+         let branch = self.branches.iter().rposition(|b| b.ids.len() > floor && b.owner == own && b.cvec == cv
+             && self.saved_owner == own && self.saved_cvec == cv && self.saved_ids.starts_with(&b.ids)
+             && tokens[..keep].starts_with(&b.ids));
++        // After a kept reply the stash is the conversation's history, not a system prompt.
++        let history = self.reply_on_stash();
+         let reused = if let Some(i) = branch {
+             self.rewind_branch(i)?
+         } else if let Some((i, n)) = best {
+@@ -743,6 +745,8 @@ impl GpuModel<'_> {
+             self.reset()?;
+             0
+         };
++        crate::active::reuse_from(if branch.is_some() { "branch" } else if best.is_some() { "parked" } else if extends || stashed > 0 && history { "continued" }
++            else if stashed > 0 { "system" } else { "none" });
+         self.branches.retain(|b| b.ids.len() <= reused && b.owner == own && b.cvec == cv);
+         self.reply_kept = false;
+         // The stash stays valid while its KV entries do: this prompt rewrites them only past `reused`. A parked state
+diff --git a/src/lib.rs b/src/lib.rs
+index 406269c..77ee438 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -32,6 +32,7 @@ pub mod cpu_moe;
+ pub mod expert_cache;
+ pub mod cpu_worker;
+ pub mod serve;
++pub mod active;
+ pub mod chat;
+ pub mod vision;
+ pub mod hf;
+diff --git a/src/main.rs b/src/main.rs
+index 0bb3ff6..5fb7f79 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -4525,6 +4525,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
+                         && serde_json::from_slice::<serde_json::Value>(&r.body).is_ok_and(|v| v["stream"] == true) {
+                         r.queued = serve::Queued::start(&c).ok();
+                     }
++                    if let Ok(r) = &mut q { r.tracked = rusting_strata::active::Guard::chat(r, i, &st); }
+                     let _ = tx.send((c, q, i, hold));
+                 });
+             });
+@@ -6557,9 +6558,9 @@ fn gguf_file(p: &Path) -> anyhow::Result<()> {
+ enum Job {
+     /// `prefill_cached` in a free slot; answers the logits, the tokens reused, the slot and when the prefill began.
+     /// `gone` is set when the client leaves while the chat waits for a slot; the chat is then dropped.
+-    Chat { ids: Vec<u32>, sys: usize, keep: usize, owner: u64, #[cfg(feature = "cvec")] cvec: bool, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
++    Chat { ids: Vec<u32>, sys: usize, keep: usize, owner: u64, #[cfg(feature = "cvec")] cvec: bool, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>>, req: usize },
+     /// `prefill_image_with` in a free slot, answered as `Chat`.
+-    Image { p: vision::Prompt, embs: Vec<Vec<Vec<f32>>>, hashes: Vec<u64>, sys: usize, keep: usize, owner: u64, #[cfg(feature = "cvec")] cvec: bool, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>> },
++    Image { p: vision::Prompt, embs: Vec<Vec<Vec<f32>>>, hashes: Vec<u64>, sys: usize, keep: usize, owner: u64, #[cfg(feature = "cvec")] cvec: bool, gone: std::sync::Arc<std::sync::atomic::AtomicBool>, back: std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>>, req: usize },
+     /// One decode step in a slot the request holds; answers the greedy next token and the logits if `logits`.
+     Step { slot: usize, token: u32, logits: bool, back: std::sync::mpsc::Sender<anyhow::Result<(u32, Vec<f32>)>> },
+     /// The request is done with its slot.
+@@ -6592,18 +6593,19 @@ fn slot_action(g: &mut GpuModel, id: usize, action: &str, file: Option<(String,
+ /// A request's handle on the model under `--parallel`; dropping it frees the slot.
+ /// `conn` is the request's connection, watched while the chat waits for a slot; `started` is when the model took
+ /// the chat, after that wait.
+-struct Client { tx: std::sync::mpsc::Sender<Job>, slot: Option<usize>, owner: u64, #[cfg(feature = "cvec")] cvec: bool, conn: Option<TcpStream>, started: Option<Instant> }
++struct Client { tx: std::sync::mpsc::Sender<Job>, slot: Option<usize>, owner: u64, #[cfg(feature = "cvec")] cvec: bool, conn: Option<TcpStream>, started: Option<Instant>, req: usize }
+ 
+ impl Client {
+     fn chat(&mut self, ids: &[u32], sys: usize, keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
+-        let ids = ids.to_vec();
++        let (ids, req) = (ids.to_vec(), self.req);
+         #[cfg(feature = "cvec")] let cvec = self.cvec;
+-        self.submit(|owner, gone, back| Job::Chat { ids, sys, keep, owner, #[cfg(feature = "cvec")] cvec, gone, back })
++        self.submit(|owner, gone, back| Job::Chat { ids, sys, keep, owner, #[cfg(feature = "cvec")] cvec, gone, back, req })
+     }
+     fn chat_image(&mut self, p: &vision::Prompt, embs: &[Vec<Vec<f32>>], hashes: &[u64], sys: usize, keep: usize) -> anyhow::Result<(Vec<f32>, usize)> {
+         let (p, embs, hashes) = (p.clone(), embs.to_vec(), hashes.to_vec());
+         #[cfg(feature = "cvec")] let cvec = self.cvec;
+-        self.submit(|owner, gone, back| Job::Image { p, embs, hashes, sys, keep, owner, #[cfg(feature = "cvec")] cvec, gone, back })
++        let req = self.req;
++        self.submit(|owner, gone, back| Job::Image { p, embs, hashes, sys, keep, owner, #[cfg(feature = "cvec")] cvec, gone, back, req })
+     }
+     /// Send a prompt job and wait for its slot.
+     fn submit(&mut self, job: impl FnOnce(u64, std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::mpsc::Sender<anyhow::Result<(Vec<f32>, usize, usize, Instant)>>) -> Job)
+@@ -6764,7 +6766,7 @@ impl Serving {
+                             let (tx, tok, tpl, jinja, name, target, next, live, last) = (tx.clone(), &**tok, *tpl, *jinja, name.clone(), target.clone(), &next, &live, &last);
+                             sc.spawn(move || {
+                                 let chat = self.wants_model(&q);
+-                                let mut l = Loaded { r: Runner::Slot(Client { tx, slot: None, owner: 0, #[cfg(feature = "cvec")] cvec: self.cvec_on.load(Relaxed), conn: None, started: None }), tok, tpl, jinja, name, target };
++                                let mut l = Loaded { r: Runner::Slot(Client { tx, slot: None, owner: 0, #[cfg(feature = "cvec")] cvec: self.cvec_on.load(Relaxed), conn: None, started: None, req: i }), tok, tpl, jinja, name, target };
+                                 let mut nx = None;
+                                 // A panic still gives back the counts below, so the model thread can switch models.
+                                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(c, q, Some(&mut l), e, self, i, &mut nx)))
+@@ -6852,6 +6854,7 @@ impl Serving {
+                                 _ => unreachable!(),
+                             };
+                             st.slot_list[*sl].begin(owner, total);
++                            if let Job::Chat { req, .. } | Job::Image { req, .. } = job { st.active.start(*req, Some(*sl)); }
+                         }
+                     }
+                     // Between two prefill forwards the decoding slots run for as long as the forward before took, so
+@@ -6913,8 +6916,11 @@ impl Serving {
+                             }
+                         }
+                     };
++                    let alone = adm.len() == 1;
+                     for ((sl, c), r) in adm.into_iter().zip(res) {
+-                        let (Job::Chat { owner, back, .. } | Job::Image { owner, back, .. }) = c else { unreachable!() };
++                        let (Job::Chat { owner, back, req, .. } | Job::Image { owner, back, req, .. }) = c else { unreachable!() };
++                        // What was read of a prompt that failed, before the next one starts.
++                        if alone { self.stats.lock().unwrap().active.sync(req); }
+                         (s.held[sl], s.who[sl]) = (r.is_ok(), owner);
+                         // A client that left during the prefill takes no slot.
+                         if back.send(r.map(|(l, u)| (l, u, sl, started))).is_err() && s.held[sl] {
+@@ -7492,7 +7498,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
+         Ok(write!(w, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(w))?)
+     };
+     // A malformed request gets a 400 (best effort: the client may be gone) and is still logged.
+-    let serve::Request { method, path, host, auth, json, form, body, .. } = match q {
++    let serve::Request { method, path, host, auth, json, form, body, tracked: _tracked, .. } = match q {
+         Ok(q) => q,
+         Err(err) => {
+             let _ = send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}));
+@@ -7834,6 +7840,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
+             let mut _live = term::Live::start();
+             let (r, tok, tpl, jinja, name) = (&mut l.r, &l.tok, l.tpl, l.jinja, l.name.as_str());
+             match r { Runner::Gpu(g) => g.owner = who.id, Runner::Slot(c) => (c.owner, c.conn) = (who.id, w.try_clone().ok()), _ => {} }
++            // Under `--parallel` the model thread does this when it gives the request a slot, and follows its prompt.
++            let alone = !matches!(r, Runner::Slot(_));
++            if alone { s.stats.lock().unwrap().active.start(i, matches!(r, Runner::Gpu(_)).then_some(0)); }
+             let mut req = match if anth { serve::messages_body(&body) } else { Ok(body.clone()) }.and_then(|b| serve::chat_request(&b)) {
+                 Ok(q) => q,
+                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
+@@ -7895,7 +7904,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
+                         }
+                         let drafts = serve::format_drafts_suffix(d.drafts);
+                         let last = serve::Last { at: created, model: name.into(), system_tokens: 0, cached_tokens: d.cached, prompt_tokens: d.prompt,
+-                            completion_tokens: d.completion, prefill_ms: d.prefill_s * 1e3, decode_ms: (total_ms - d.prefill_s * 1e3).max(0.0), finish: d.finish.into() };
++                            completion_tokens: d.completion, prefill_ms: d.prefill_s * 1e3, decode_ms: (total_ms - d.prefill_s * 1e3).max(0.0), finish: d.finish.into(),
++                            request: rusting_strata::active::Done { read_tokens: d.prompt.saturating_sub(d.cached),
++                                drafts: d.drafts.map(|(_, proposed, accepted)| (proposed, accepted)), ..st.active.finish(i).0 } };
+                         log(&last, "", &drafts);
+                         st.record(last);
+                         Ok(())
+@@ -7963,6 +7974,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
+             // error lines, so a connection that fails can be paired with its request.
+             say!("request {i}: {method} {p} key={key_name} model={name} prompt={} tok stream={} tools={}",
+                 ids.len(), req.stream, req.tools.len());
++            s.stats.lock().unwrap().active.prompt(i, ids.len());
+             // The request's own expert hit rate, from the cache counters before and after it.
+             let hits = |r: &Runner| r.expert_summary().map(|s| (s.hits, s.misses));
+             let h0 = hits(r);
+@@ -8069,6 +8081,8 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
+                 {
+                     let mut st = s.stats.lock().unwrap();
+                     st.finish_prefill(live_prompt_len.saturating_sub(cached), (t1 - t0).as_secs_f64());
++                    if alone { st.active.sync(i); }
++                    st.active.replying(i, cached, (t1 - t0).as_secs_f64());
+                     if matches!(r, Runner::Gpu(_)) { st.slot_list[0].advance(live_prompt_len); }
+                 }
+                 if serve::gone(&w) { anyhow::bail!("client closed the connection"); }
+@@ -8084,7 +8098,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
+                 let mut last_stream_activity = Instant::now();
+                 let think_cap = Some((think_open, req.thinking_budget.unwrap_or(e.thinking_budget), tpl.think_close_newlines()));
+                 decode(r, tok, e.mtp() > 0, &mut smp, logits, n, think_cap, &mut |t| {
+-                    s.stats.lock().unwrap().live_tokens += 1;
++                    { let mut st = s.stats.lock().unwrap(); st.live_tokens += 1; st.active.token(i); }
+                     // A client that left stops the reply (a stream notices on the next write; held text writes nothing).
+                     k += 1;
+                     if k % 16 == 0 && serve::gone(&w) { anyhow::bail!("client closed the connection"); }
+@@ -8112,6 +8126,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
+             term::server_quality(hits(r), draft_counts);
+             {
+                 let mut st = s.stats.lock().unwrap();
++                if alone { st.active.sync(i); }
+                 if busy { st.busy -= 1; }
+                 st.finish_request();
+                 if res.as_ref().is_err_and(vram_short) { st.last_error = Some("out of memory"); }
+@@ -8129,7 +8144,12 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
+             let decoded = t1.elapsed();
+             let ms = |d: Duration| d.as_secs_f64() * 1e3;
+             let mut last = serve::Last { at: created, model: name.into(), system_tokens: n_system, cached_tokens: cached,
+-                prompt_tokens: ids.len(), completion_tokens: k, prefill_ms: ms(t1 - t0), decode_ms: ms(decoded), finish: String::new() };
++                prompt_tokens: ids.len(), completion_tokens: k, prefill_ms: ms(t1 - t0), decode_ms: ms(decoded), finish: String::new(), request: Default::default() };
++            let (request, known_cached) = s.stats.lock().unwrap().active.finish(i);
++            // A prompt that was not read to its end still took its cached tokens.
++            last.cached_tokens = last.cached_tokens.max(known_cached);
++            last.request = rusting_strata::active::Done { experts: h0.zip(hits(r)).map(|((h0, m0), (h1, m1))| (h1.saturating_sub(h0), m1.saturating_sub(m0))),
++                drafts: draft_counts.map(|(_, proposed, accepted)| (proposed, accepted)), ..request };
+             // The next request starts from the saved history state or from scratch. A stream that already started is just cut off.
+             let (out, stop) = match res {
+                 Ok(x) => x,
+@@ -10127,6 +10147,7 @@ mod calibrate_cli_tests {
+             prefill_ms: 204.06,
+             decode_ms: 3750.0,
+             finish: "stop".into(),
++            request: Default::default(),
+         };
+         let plain = format_done_line("open", &last, "", "");
+         assert!(!plain.contains("drafts accepted"), "{plain}");
+diff --git a/src/serve.rs b/src/serve.rs
+index abdb983..b36d499 100644
+--- a/src/serve.rs
++++ b/src/serve.rs
+@@ -23,6 +23,9 @@ pub struct Request {
+     pub body: Vec<u8>,
+     /// Set by the accept loop for a streamed chat that waits in the queue (`Queued`).
+     pub queued: Option<std::sync::Arc<Queued>>,
++    /// `X-Request-Tag`, and a chat request's place among the `active` ones.
++    pub tag: Option<String>,
++    pub tracked: Option<crate::active::Guard>,
+ }
+ 
+ /// Default limit on an HTTP request body (8 MiB); raised with `serve --max-body`.
+@@ -76,6 +79,7 @@ pub fn read_request_limited(r: &mut impl BufRead, max_body: usize, big: &dyn Fn(
+     let (method, path) = (it.next().context("empty request")?.to_string(), it.next().context("no path")?.to_string());
+     let (mut len, mut host, mut auth, mut json, mut form, mut proxied, mut chunked) = (0, String::new(), String::new(), false, false, false, false);
+     let (mut origin, mut cors_headers) = (String::new(), String::new());
++    let mut tag = None;
+     loop {
+         line.clear();
+         if h.read_line(&mut line)? == 0 { bail!("headers cut off or too long"); }
+@@ -97,6 +101,7 @@ pub fn read_request_limited(r: &mut impl BufRead, max_body: usize, big: &dyn Fn(
+             }
+             "forwarded" | "x-real-ip" => proxied = true,
+             "origin" => origin = v.to_string(),
++            "x-request-tag" => tag = crate::active::tag(v),
+             "access-control-request-headers" => cors_headers = v.to_string(),
+             _ if k.starts_with("x-forwarded-") => proxied = true,
+             _ => {}
+@@ -104,7 +109,7 @@ pub fn read_request_limited(r: &mut impl BufRead, max_body: usize, big: &dyn Fn(
+     }
+     // A saved chat holds its images, and a file for the sandbox may be 32 MB as base64: those two routes take more,
+     // but only from someone the guard lets in.
+-    let mut q = Request { method, path, host, auth, json, form, proxied, origin, cors_headers, body: Vec::new(), queued: None };
++    let mut q = Request { method, path, host, auth, json, form, proxied, origin, cors_headers, body: Vec::new(), queued: None, tag, tracked: None };
+     let max: usize = match q.path.split('?').next().unwrap_or_default() {
+         "/api/chat" if q.method == "POST" && big(&q) => max_body.max(256 << 20),
+         "/api/sandbox/file" if q.method == "POST" && big(&q) => max_body.max(48 << 20),
+@@ -1215,6 +1220,8 @@ pub struct Stats {
+     pub completion_tokens: u64,
+     /// The latest requests, oldest first (at most 40).
+     pub recent: std::collections::VecDeque<Last>,
++    /// The chat requests queued or running, by arrival.
++    pub active: crate::active::Active,
+ }
+ 
+ /// One answered chat request.
+@@ -1233,6 +1240,8 @@ pub struct Last {
+     pub prefill_ms: f64,
+     pub decode_ms: f64,
+     pub finish: String,
++    #[serde(flatten)]
++    pub request: crate::active::Done,
+ }
+ 
+ /// Totals of answered chat requests for one model or one API key, kept across server runs (`rustingstrata stats`).
+@@ -1426,7 +1435,7 @@ impl Default for Stats {
+             slot_list: Vec::new(),
+             state: "idle", live_prompt: 0, live_prompt_read: 0, live_prefill_tok_s: 0.0,
+             prefill_base: 0, prefill_started: None,
+-            requests: 0, prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0, recent: Default::default(),
++            requests: 0, prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0, recent: Default::default(), active: Default::default(),
+         }
+     }
+ }
+@@ -1468,6 +1477,7 @@ impl Stats {
+     /// (`GET /api/stats`) while a prompt prefills. The request loop itself blocks in that call, so this is where the
+     /// progress the engine already reports (`term::prefilled`) becomes visible.
+     pub fn refresh_live(&mut self) {
++        self.active.refresh();
+         if self.busy > 0 && self.vram.is_some() && let Some(vram) = crate::deepseek::mat::dev::live_vram() {
+             self.vram = Some(vram);
+         }
+@@ -1538,9 +1548,11 @@ impl Stats {
+     /// The stats with no model loaded (`model` while it loads), keeping the totals and recent requests since start.
+     pub fn unload(&mut self, model: Option<String>) {
+         let recent = std::mem::take(&mut self.recent);
++        // Requests that wait for the next model stay listed.
++        let active = std::mem::take(&mut self.active);
+         *self = Stats { loading: model.is_some(), state: if model.is_some() { "loading" } else { "idle" }, model,
+             requests: self.requests, prompt_tokens: self.prompt_tokens, cached_tokens: self.cached_tokens,
+-            completion_tokens: self.completion_tokens, recent, ..Default::default() };
++            completion_tokens: self.completion_tokens, recent, active, ..Default::default() };
+     }
+ }
+ 
+-- 
+2.47.3
+
