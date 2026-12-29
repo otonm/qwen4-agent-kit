@@ -183,13 +183,16 @@ if ((smoke)); then step "Smoke test"; docker compose run --rm smoke || die "the 
 
 step "Ready"
 addresses=$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9.]+$' | grep -vE '^172\.(1[6-9]|2[0-9]|3[01])\.' || true)
-command -v tailscale >/dev/null && addresses+=$'\n'$(tailscale ip -4 2>/dev/null || true)
+tailscale=$(tailscale ip -4 2>/dev/null | grep -m1 -E '^[0-9.]+$' || true)
+host=${tailscale:-$(head -n 1 <<<"$addresses")}  # for pi: Tailscale if present, else the LAN
+addresses+=$'\n'$tailscale
 # shellcheck disable=SC2013
 for a in $(sort -u <<<"$addresses"); do
   printf '  monitor http://%s:%s   API http://%s:%s/v1\n' "$a" "$monitor_port" "$a" "$port"
 done
 echo "  API key: API_KEY in .env (default: local). The monitor has no login: anyone who can reach it can read your sessions."
 echo
-docker logs --since "$since" coding-agent-llm 2>&1 | sed -n '/^== pi coding agent config/,/^On another machine/p'
+docker logs --since "$since" coding-agent-llm 2>&1 | sed -n '/^== pi coding agent config/,/^}/p' |
+  sed "/\"baseUrl\"/s/127\.0\.0\.1/${host:-127.0.0.1}/"
 echo
 echo "Stop: ./stop.sh    Logs: docker compose logs -f llm    After a change in .env: ./start.sh"

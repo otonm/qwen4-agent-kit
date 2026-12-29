@@ -240,8 +240,8 @@ docker compose stop llm && docker compose run --rm llm calibrate && ./start.sh
 **Remove everything:** `docker compose down -v --remove-orphans`, then `docker image rm codingkit/llm codingkit/proxy codingkit/monitor`. The models stay in `MODELS_DIR`.
 
 ## Connecting clients
-**pi:** `./start.sh` prints a block for `~/.pi/agent/models.json`; it is also in `docker compose logs llm`. Merge it into the file, then choose the model with
-`/model`. On another machine, replace `127.0.0.1` with the address of the server. Do this again when the context size changes: pi must know it to shorten
+**pi:** `./start.sh` prints a block for `~/.pi/agent/models.json`, with the Tailscale address of the server, or else its LAN address. Merge it into the file, then choose the model with
+`/model`. (`docker compose logs llm` shows the same block with `127.0.0.1`.) Do this again when the context size changes: pi must know it to shorten
 long conversations in time.
 
 **Other clients:**

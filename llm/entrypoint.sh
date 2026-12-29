@@ -188,7 +188,7 @@ pi_config() {
       "apiKey": $(json_string "$API_KEY"),
       "compat": {"supportsDeveloperRole": false, "supportsReasoningEffort": false, "thinkingFormat": "qwen-chat-template"},
       "models": [{"id": $(json_string "$id"), "name": "Qwen4 35B-A3B local ($((CTX / 1000))K)", "reasoning": true, "input": ["text"],
-                  "contextWindow": $CTX, "maxTokens": 8192}]
+                  "contextWindow": $CTX, "maxTokens": 16384}]
     }
   }
 }
