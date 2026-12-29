@@ -38,6 +38,9 @@ model_dir()   { case "$1" in unsloth) echo qwen4/UD-Q4_K_M ;; atomic) echo atomi
 model_shard() { case "$1" in unsloth) echo Qwen4-35B-A3B-UD-Q4_K_M ;; atomic) echo Qwen4-35B-A3B-Uncensored-AD-IQ4_XS ;; esac; }
 has_model()   { [[ -f "$1/$(model_dir "$2")/$(model_shard "$2")-00001-of-00002.gguf" && -f "$1/$(model_dir "$2")/$(model_shard "$2")-00002-of-00002.gguf" ]]; }
 running()     { [[ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" == true ]]; }
+# Rootless containers lose the groups of the user, so access from this shell proves nothing.
+gpu_in_container() { docker run --rm --pull never --network none --device /dev/dri --entrypoint bash codingkit/llm -c 'for n in /dev/dri/renderD*; do [[ -r "$n" && -w "$n" ]] && exit 0; done; exit 1'; }
+no_gpu="the llm container cannot open /dev/dri/renderD*. With rootless docker the group 'render' is not enough: see 'GPU access with rootless docker' in README.md."
 free_gb()     { local d=$1; while [[ ! -e "$d" ]]; do d=$(dirname "$d"); done; df -Pk "$d" | awk 'NR==2{printf "%d",$4/1048576}'; }
 
 step "Docker"
@@ -83,7 +86,8 @@ for n in /dev/dri/renderD*; do
   nodes=$((nodes + 1)); [[ -r "$n" && -w "$n" ]] && usable=$((usable + 1))
 done
 if ((nodes == 0)); then bad "no /dev/dri/renderD*: the amdgpu driver is not loaded, or the GPU is not passed through to this VM."
-elif ((usable == 0 && rootless)); then bad "no access to /dev/dri/renderD*: sudo usermod -aG render,video $USER, then log in again."; fi
+elif ((usable == 0 && rootless)); then bad "$no_gpu"
+elif docker image inspect codingkit/llm >/dev/null 2>&1 && ! gpu_in_container; then bad "$no_gpu"; fi
 vram=0 vram_used=0
 for d in /sys/class/drm/card*/device; do
   [[ -r "$d/mem_info_vram_total" ]] || continue
@@ -150,10 +154,12 @@ fi
 
 step "Building the images (the first time takes 2 to 10 minutes)"
 docker compose build || die "the build failed: see the messages above."
+gpu_in_container || die "$no_gpu"
 
 step "Starting"
 docker compose up -d || die "docker compose could not start the containers: see the message above."
 since=$(docker inspect -f '{{.State.StartedAt}}' coding-agent-llm)
+restarts=$(docker inspect -f '{{.RestartCount}}' coding-agent-llm)  # a container that kept running still counts its old failures
 echo "Waiting for the model. Ctrl+C stops only the waiting."
 # Only the lines that tell how far it is.
 docker logs -f --since "$since" coding-agent-llm 2>&1 |
@@ -163,10 +169,10 @@ follower=$!
 stop_following() { pkill -P $$ -f 'docker logs -f --since' 2>/dev/null || true; kill "$follower" 2>/dev/null || true; }
 trap 'stop_following; [[ "$settings" == .env ]] || rm -f "$settings"' EXIT
 until [[ "$(docker inspect -f '{{.State.Health.Status}}' coding-agent-llm)" == healthy ]]; do
-  if (($(docker inspect -f '{{.RestartCount}}' coding-agent-llm) > 1)); then
+  if (($(docker inspect -f '{{.RestartCount}}' coding-agent-llm) > restarts + 1)); then
     sleep 1
     printf '\n' >&2
-    docker logs --tail 15 coding-agent-llm 2>&1 | uniq >&2
+    docker logs --since "$since" --tail 15 coding-agent-llm 2>&1 | uniq >&2
     die "the server keeps stopping: see the ERROR above. Correct .env, then run ./start.sh again (docker compose down stops the attempts)."
   fi
   sleep 2

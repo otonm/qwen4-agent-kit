@@ -62,7 +62,7 @@ check_host() {
   [[ "$flags" == *" abm "* || "$flags" == *" lzcnt "* ]] || miss+=" lzcnt/abm"
   [[ -z "$miss" ]] || die "CPU lacks x86-64-v3 flags:$miss. This image cannot run here; use a newer CPU (or enable these flags in the VM)."
   for node in /dev/dri/renderD*; do [[ -r "$node" && -w "$node" ]] && gpu=$node; done
-  [[ -n "$gpu" ]] || die "no readable and writable /dev/dri/renderD*. Pass /dev/dri into the container and add the user running docker to the 'render' group on the host."
+  [[ -n "$gpu" ]] || die "no readable and writable /dev/dri/renderD*. Pass /dev/dri into the container. With rootless docker the group 'render' is not enough: see 'GPU access with rootless docker' in README.md."
   vk=$(vulkaninfo 2>/dev/null || true)
   [[ "$vk" == *VK_KHR_cooperative_matrix* ]] || warn "no Vulkan device with VK_KHR_cooperative_matrix: prefill will be much slower (check 'docker compose run --rm --entrypoint vulkaninfo llm')."
   log "driver: $(pacman -Q vulkan-radeon)"

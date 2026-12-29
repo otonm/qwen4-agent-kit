@@ -37,7 +37,14 @@ Later starts skip all three and take about 15 seconds.
 | Disk | about 60 GB | model 35 GB, images and build about 15 GB; an SSD |
 | System | Linux with docker and a current docker compose plugin | tested with Debian 13, rootless docker, in a KVM guest |
 
-With rootless docker, your user needs access to the GPU: `sudo usermod -aG render,video $USER`, then log in again.
+### GPU access with rootless docker
+The container runs as your user but without your groups, so being in the group `render` is not enough. Open the render node with a udev rule:
+```bash
+echo 'SUBSYSTEM=="drm", KERNEL=="renderD*", MODE="0666"' | sudo tee /etc/udev/rules.d/99-render.rules
+sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=drm
+```
+Every local user can then use the GPU for rendering and compute. To allow only your user, install `acl` and replace `MODE="0666"` in the rule with
+`RUN+="/usr/bin/setfacl -m u:YOUR_USER:rw $env{DEVNAME}"`.
 
 ## How it works
 ```
@@ -294,7 +301,7 @@ For scripts: `GET /api/data` (all statistics), `/api/history/<seconds>` (60, 300
 | only 131,072 tokens although the RAM is enough | the RAM was below 20 GiB when the server started. In a VM the cause is often ballooning: watch `grep MemTotal /proc/meminfo`, and give the VM a fixed amount |
 | suddenly very slow, the disk is busy | too little RAM: experts are read from the disk. Close other programs; do not copy large files during a long prompt |
 | slow from the start | another program uses the VRAM, or the log says `cooperative matrix f16 no` (its `driver:` line should show Mesa 26 or newer) |
-| no GPU in the container | `docker compose run --rm --entrypoint vulkaninfo llm`; check the group `render` and the GPU passthrough. `vdrm_device_connect failed` in the log is harmless |
+| no GPU in the container | `docker compose run --rm --entrypoint vulkaninfo llm`; check the GPU passthrough and [the access to the GPU](#gpu-access-with-rootless-docker). `vdrm_device_connect failed` in the log is harmless |
 | "prompt is too long" | longer than the context of one agent. pi shortens the conversation by itself |
 | `.env not found` | run `./start.sh`. The file is required, so that the wrong model is never downloaded by accident |
 | port is used by another program | change `PORT` or `MONITOR_PORT` |
