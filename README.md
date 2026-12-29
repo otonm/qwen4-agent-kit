@@ -240,25 +240,94 @@ docker compose stop llm && docker compose run --rm llm calibrate && ./start.sh
 **Remove everything:** `docker compose down -v --remove-orphans`, then `docker image rm codingkit/llm codingkit/proxy codingkit/monitor`. The models stay in `MODELS_DIR`.
 
 ## Connecting clients
-**pi:** `./start.sh` prints a block for `~/.pi/agent/models.json`, with the Tailscale address of the server, or else its LAN address. Merge it into the file, then choose the model with
-`/model`. (`docker compose logs llm` shows the same block with `127.0.0.1`.) Do this again when the context size changes: pi must know it to shorten
-long conversations in time.
+In the examples, replace `<server>` with the address of the server, and `local` with your `API_KEY` if you set one. They fit the default model and
+`PROFILE=500k`; with another context size, change 512000 too (see the table at the end of this section).
 
-**Other clients:**
+### pi
+`./start.sh` prints a block for `~/.pi/agent/models.json`, with the Tailscale address of the server, or else its LAN address. Merge it into the file, then choose the model with
+`/model`. Do this again when the context size changes: pi must know it to shorten long conversations in time.
+
+The thinking levels in pi are off, low, high and xhigh, as in the engine. pi's default level `medium` becomes high; for faster replies, set
+`"defaultThinkingLevel": "low"` in `~/.pi/agent/settings.json`.
+
+```json
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "local-qwen4": {
+      "name": "Local Qwen4 (Strata)",
+      "baseUrl": "http://<server>:8080/v1",
+      "api": "openai-completions",
+      "apiKey": "local",
+      "compat": {"supportsDeveloperRole": false, "supportsReasoningEffort": false, "thinkingFormat": "chat-template",
+                 "chatTemplateKwargs": {"enable_thinking": {"$var": "thinking.enabled"}, "preserve_thinking": true,
+                                        "reasoning_effort": {"$var": "thinking.effort", "omitWhenOff": true}}},
+      "models": [{"id": "Qwen4-35B-A3B-UD-Q4_K_M", "name": "Qwen4 35B-A3B local (512K)", "reasoning": true, "input": ["text"],
+                  "contextWindow": 512000, "maxTokens": 16384,
+                  "thinkingLevelMap": {"minimal": null, "medium": null, "xhigh": "xhigh"}}]
+    }
+  }
+}
+```
+
+### opencode
+Merge this into `~/.config/opencode/opencode.json`, or put it into `opencode.json` in a project. The variants are the thinking levels:
+`opencode run -m "local-qwen4/qwen4#low" "your prompt"`.
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "local-qwen4/qwen4",
+  "providers": {
+    "local-qwen4": {
+      "name": "Local Qwen4 (Strata)",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {"baseURL": "http://<server>:8080/v1", "apiKey": "local"},
+      "models": {
+        "qwen4": {
+          "modelID": "Qwen4-35B-A3B-UD-Q4_K_M",
+          "name": "Qwen4 35B-A3B local",
+          "capabilities": {"tools": true, "input": ["text"], "output": ["text"]},
+          "limit": {"context": 512000, "output": 16384},
+          "variants": [
+            {"id": "off", "body": {"chat_template_kwargs": {"enable_thinking": false}}},
+            {"id": "low", "body": {"chat_template_kwargs": {"enable_thinking": true, "reasoning_effort": "low"}}},
+            {"id": "high", "body": {"chat_template_kwargs": {"enable_thinking": true, "reasoning_effort": "high"}}},
+            {"id": "xhigh", "body": {"chat_template_kwargs": {"enable_thinking": true, "reasoning_effort": "xhigh"}}}
+          ]
+        }
+      }
+    }
+  }
+}
+```
+
+### Claude Code
+Put this function into `~/.bashrc` or `~/.zshrc` and start `claude-local`; plain `claude` keeps using your account (tested with 2.1.357: a prompt with a tool
+call). Anthropic does not support Claude Code with other models, so an update can break this.
+```bash
+claude-local() {
+  local model=Qwen4-35B-A3B-UD-Q4_K_M
+  ANTHROPIC_BASE_URL=http://<server>:8080 ANTHROPIC_AUTH_TOKEN=local \
+  ANTHROPIC_MODEL=$model ANTHROPIC_DEFAULT_OPUS_MODEL=$model ANTHROPIC_DEFAULT_SONNET_MODEL=$model ANTHROPIC_DEFAULT_HAIKU_MODEL=$model \
+  CLAUDE_CODE_MAX_CONTEXT_TOKENS=512000 CLAUDE_CODE_MAX_OUTPUT_TOKENS=16384 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
+  claude "$@"
+}
+```
+
+### Other clients
 
 | setting | value |
 |---|---|
 | OpenAI base URL | `http://<server>:8080/v1` |
-| Anthropic base URL | `http://<server>:8080` (a tool call was tested, Claude Code was not) |
+| Anthropic base URL | `http://<server>:8080` |
 | API key | `API_KEY`, by default `local` |
-| Model | any name: the loaded model always answers |
+| Model | any name |
 | Context | 512000 or 131072, half of it per agent with two agents |
 
 ```bash
 curl http://<server>:8080/v1/chat/completions -H "Authorization: Bearer local" -H "Content-Type: application/json" \
   -d '{"messages":[{"role":"user","content":"Hello"}],"chat_template_kwargs":{"enable_thinking":false}}'
 ```
-The model thinks before it answers. `"enable_thinking": false`, as above, turns that off for one request, `EXTRA_ARGS="--think false"` for all that do not ask.
 
 ## Monitor
 `http://<server>:8081`, from top to bottom:
@@ -320,9 +389,6 @@ RX 9070 XT, 8 CPU threads, 15 GiB RAM, `MODEL=atomic`, tokens per second.
 | prompt of 498K, 22 GiB RAM (RustingStrata 1.8.9) | 347 (24 minutes), the next turn 3.5 s | 35 |
 
 The proxy adds about 2 ms per request.
-
-**Not tested:** the 500K profile on the current version of the engine, two contexts that are both nearly full, two agents with 20 to 22 GiB RAM, images in prompts,
-several GPUs, Claude Code as a client.
 
 ## Development
 ```bash

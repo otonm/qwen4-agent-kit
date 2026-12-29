@@ -186,9 +186,12 @@ pi_config() {
       "baseUrl": "http://127.0.0.1:$PORT/v1",
       "api": "openai-completions",
       "apiKey": $(json_string "$API_KEY"),
-      "compat": {"supportsDeveloperRole": false, "supportsReasoningEffort": false, "thinkingFormat": "qwen-chat-template"},
+      "compat": {"supportsDeveloperRole": false, "supportsReasoningEffort": false, "thinkingFormat": "chat-template",
+                 "chatTemplateKwargs": {"enable_thinking": {"\$var": "thinking.enabled"}, "preserve_thinking": true,
+                                        "reasoning_effort": {"\$var": "thinking.effort", "omitWhenOff": true}}},
       "models": [{"id": $(json_string "$id"), "name": "Qwen4 35B-A3B local ($((CTX / 1000))K)", "reasoning": true, "input": ["text"],
-                  "contextWindow": $CTX, "maxTokens": 16384}]
+                  "contextWindow": $CTX, "maxTokens": 16384,
+                  "thinkingLevelMap": {"minimal": null, "medium": null, "xhigh": "xhigh"}}]
     }
   }
 }
