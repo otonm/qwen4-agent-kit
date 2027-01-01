@@ -194,5 +194,7 @@ echo "  API key: API_KEY in .env (default: local). The monitor has no login: any
 echo
 docker logs --since "$since" coding-agent-llm 2>&1 | sed -n '/^== pi coding agent config/,/^}/p' |
   sed "/\"baseUrl\"/s/127\.0\.0\.1/${host:-127.0.0.1}/"
+echo "  Copy pi/local-qwen4.ts to ~/.pi/agent/extensions/ on the client too: pi then follows the context size of the running server."
 echo
 echo "Stop: ./stop.sh    Logs: docker compose logs -f llm    After a change in .env: ./start.sh"
+echo "Running with TWO_AGENT_SYSTEM=$two. Switch once: TWO_AGENT_SYSTEM=$([[ "$two" == true ]] && echo false || echo true) ./start.sh    For good: change it in .env"

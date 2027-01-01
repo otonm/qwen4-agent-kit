@@ -76,6 +76,7 @@ If a container crashes, docker starts it again.
 | `llm/` | image and start logic of the engine (`entrypoint.sh`) |
 | `patches/` | changes to the engine, and [how to move to a newer version](patches/README.md) |
 | `proxy/`, `monitor/` | the two Python programs (standard library only) with their tests |
+| `pi/local-qwen4.ts` | extension for pi: takes the context size from the running server |
 | `tests/smoke_test.py` | test of a running server |
 
 | docker volume | content | if you delete it |
@@ -107,7 +108,7 @@ What it does, in this order:
 | Build | builds the three images. Nothing changed: a few seconds | stops, your running containers stay as they are |
 | Start | creates or renews only the containers that changed. **That ends their running requests** | stops |
 | Wait | shows download, calibration, and loading until the model answers. Ctrl+C ends only the waiting | if the server keeps stopping, shows its error |
-| Ready | prints all addresses, also the one of Tailscale, and the configuration for pi | |
+| Ready | prints all addresses, also the one of Tailscale, the configuration for pi, and how to switch between one and two agents | |
 
 The lines begin with `ok`, `note` (good to know), `WARN` (works, but slowly or not tested) or `FAIL`. All checks run before the script gives up, so you see every
 problem at once. It ends with 0 when all is well, with 1 after a problem, and with 2 after a wrong option.
@@ -194,8 +195,13 @@ EXTRA_ARGS="--cache-ram 8192"
 **One or two agents?** With one agent slot, requests take turns. That is usually faster for everybody: with two short jobs started together (10K prompt,
 500-token reply), one slot finished them after 13 and 25 seconds, two slots after 26 and 32. The engine keeps several conversations in RAM, so agents
 that take turns do not start from zero. In real work with pi, one agent wrote
-85 tokens per second, and two at the same time 38 each. Choose `TWO_AGENT_SYSTEM=true` if one agent often reads very long prompts, or works for a long time without
-a break, while the other one should go on.
+85 tokens per second, and two at the same time 38 each.
+Choose `TWO_AGENT_SYSTEM=true` if two agents often work at the same time and one should not wait while the other writes. Only writing runs in parallel:
+while one agent reads a long prompt, the other waits (a short request waited 54 seconds for a 40K prompt).
+
+**Switching between them:** `TWO_AGENT_SYSTEM=false ./start.sh` starts one agent with 512,000 tokens, `TWO_AGENT_SYSTEM=true ./start.sh` two with 256,000
+each. This holds until the next `./start.sh`, which reads `.env` again; to keep it, change `.env`. A switch restarts the model and **ends all running
+requests**.
 
 **How much context?** 500K needs 20 GiB RAM. A larger context does not make short prompts slower to read, but it takes memory from the experts. If the RAM
 is just enough, `CTX=262144` with `PROFILE=500k` is a compromise (not tested as a single slot).
@@ -245,7 +251,9 @@ In the examples, replace `<server>` with the address of the server, and `local` 
 
 ### pi
 `./start.sh` prints a block for `~/.pi/agent/models.json`, with the Tailscale address of the server, or else its LAN address. Merge it into the file, then choose the model with
-`/model`. Do this again when the context size changes: pi must know it to shorten long conversations in time.
+`/model`. Pi must know the context size to shorten long conversations in time. Copy `pi/local-qwen4.ts` to `~/.pi/agent/extensions/` on the client, and pi asks the server
+for it at every start; the block stays as it is, and its size is used when the server does not answer at the start. After a switch, wait until `./start.sh` has
+finished, then type `/reload` in a pi that is already open. Without the extension, merge the block again whenever the context size changes.
 
 The thinking levels in pi are off, low, high and xhigh, as in the engine. pi's default level `medium` becomes high; for faster replies, set
 `"defaultThinkingLevel": "low"` in `~/.pi/agent/settings.json`.
@@ -387,6 +395,9 @@ RX 9070 XT, 8 CPU threads, 15 GiB RAM, `MODEL=atomic`, tokens per second.
 | pi at work, one agent: 177 requests up to 114K tokens | 98 % came from the cache | 85 (63 to 99) |
 | pi at work, two agents, 2 x 65K: 111 requests | 97 % came from the cache | 38 each (22 to 53) |
 | prompt of 498K, 22 GiB RAM (RustingStrata 1.8.9) | 347 (24 minutes), the next turn 3.5 s | 35 |
+| prompt of 492K, one agent, `MODEL=unsloth`, 22 GiB RAM (RustingStrata 1.9.1) | 371 (22 minutes) | |
+| two prompts of 241K sent together, 2 x 256K, `MODEL=unsloth`, 22 GiB RAM | 501 and 537, one after the other (8 and 15.5 minutes) | |
+| two agents, 4 turns each from 11K tokens, `MODEL=unsloth`, 22 GiB RAM | | one slot: about 77, taking turns, 90 s in total; two slots: 30 to 40 each, 85 s in total |
 
 The proxy adds about 2 ms per request.
 
